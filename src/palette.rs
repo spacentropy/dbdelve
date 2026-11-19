@@ -346,6 +346,7 @@ pub enum Command {
     ImportRows,
     ImportRowsFromClipboard,
     CloseObject(u64),
+    CloseAllTabs,
     /// Stage a `NULL`, the empty string or `DEFAULT` on the active cell. The
     /// rows are how the gestures stop being folklore; the cell menu dispatches
     /// the same actions.
@@ -1785,9 +1786,14 @@ impl Palette {
                             .min_w_0()
                             .overflow_hidden()
                             .whitespace_nowrap()
+                            // The name keeps its width and the detail gives
+                            // way first: a long host otherwise squeezes the
+                            // name to nothing, and the name is what tells two
+                            // connections on similar hosts apart.
                             .child(
                                 div()
-                                    .min_w_0()
+                                    .flex_shrink_0()
+                                    .max_w_full()
                                     .overflow_hidden()
                                     .text_ellipsis()
                                     .text_color(if item.muted { t.text_muted } else { t.text })
@@ -1795,11 +1801,14 @@ impl Palette {
                                         label.font_weight(FontWeight::MEDIUM)
                                     })
                                     .when(item.mono, |label| label.font_family(mono.clone()))
+                                    .debug_selector(|| format!("palette-label-{}", item.label))
                                     .child(highlighted(item.label.clone(), &ranges, t)),
                             )
                             .children(item.detail.clone().map(|detail| {
                                 div()
-                                    .flex_shrink_0()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .text_ellipsis()
                                     .font_family(mono.clone())
                                     .text_size(px(layout::chrome(layout::TEXT_SM)))
                                     .text_color(t.text_faint)
@@ -4532,6 +4541,12 @@ fn command_items(workspace: &Workspace, profile: &Profile, cx: &App) -> Vec<Item
     }
     items.extend(appearance_items(overrides));
     items.extend(workspace.update.iter().flat_map(update_items));
+    if !profile.session.strip_tabs().is_empty() {
+        items.push(bound(
+            command("Close all tabs", icon::CLOSE, Command::CloseAllTabs, TAB),
+            "close_all_tabs",
+        ));
+    }
     // One row rather than a Show/Hide pair: the palette is built from the
     // session, which does not know whether the column is folded.
     items.push(bound(
