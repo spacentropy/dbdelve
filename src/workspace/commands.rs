@@ -709,6 +709,8 @@ impl Workspace {
         match command {
             Command::OpenObject(target) => self.open_explorer_target(target, window, cx),
             Command::OpenQuery(name) => self.open_saved_query(name, window, cx),
+            Command::OpenFile(path) => self.open_listed_file(path, window, cx),
+            Command::MoveSavedQueries => self.pick_queries_folder(window, cx),
             Command::OpenScratch => self.open_scratch_query(window, cx),
             Command::NewQuery => self.new_query(&NewQuery, window, cx),
             Command::RunQuery => self.run_query(&RunQuery, window, cx),
@@ -716,7 +718,7 @@ impl Workspace {
             Command::FormatQuery => self.format_query(&FormatQuery, window, cx),
             Command::ShowPlan(showing) => self.show_plan(showing, cx),
             Command::SaveQuery => self.save_query(&SaveQuery, window, cx),
-            Command::RenameQuery => self.rename_query(window, cx),
+            Command::SaveQueryAs => self.save_query_as(&crate::actions::SaveQueryAs, window, cx),
             Command::PickQueryToDelete => self.open_palette(PaletteMode::DeleteQuery, window, cx),
             Command::DeleteQuery(name) => self.ask_delete_saved_query(name, cx),
             Command::QueryHistory => {
@@ -813,7 +815,24 @@ impl Workspace {
             Command::SetSchema(name) => _ = self.set_schema(name, cx),
             Command::PickSchemaToExport => self.pick_schema_to_export(window, cx),
             Command::ExportSchema(name) => self.open_schema_export(name, cx),
-            Command::SetTheme(side, theme) => self.set_theme(side, *theme, window, cx),
+            // The row holds the theme as the list opened on it; a file
+            // rewritten since must not be put back on screen and kept there.
+            Command::SetTheme(side, theme) => {
+                let theme = theme::user::current(*theme);
+                match side.filter(|side| theme.appearance != *side) {
+                    // Its file changed side since the list opened: filed
+                    // under this one it would be worn on the wrong side.
+                    Some(side) => self.note(
+                        format!(
+                            "{} is no longer a {}.",
+                            theme.name,
+                            side.theme_label().to_lowercase()
+                        ),
+                        cx,
+                    ),
+                    None => self.set_theme(side, theme, window, cx),
+                }
+            }
             Command::BrowseThemes(source, side) => {
                 self.open_palette(PaletteMode::ImportTheme(source, side), window, cx)
             }

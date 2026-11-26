@@ -22,12 +22,19 @@ mod objects;
 mod profiles;
 mod projects;
 mod queries;
+mod query_move;
 mod sidebar;
 mod stable_import;
 mod tabs;
 mod welcome;
 
 use std::collections::{HashMap, HashSet};
+
+/// How often [`Workspace::reload_themes`] looks at the theme directory. Polled
+/// rather than watched: reading a few small files a second costs nothing measurable, and
+/// a watcher would add a dependency and per-platform event quirks (an atomic
+/// replace arrives as create, rename and remove) for no gain at this size.
+const THEME_RECHECK: std::time::Duration = std::time::Duration::from_secs(1);
 
 use crate::export::ClipboardFormat;
 use gpui_component::menu::{DropdownMenu, PopupMenu, PopupMenuItem};
@@ -98,6 +105,9 @@ pub(crate) struct Settings {
     pub(crate) verbose_logging: bool,
     /// Whether the first-run greeting has played on the welcome surface.
     pub(crate) welcomed: bool,
+    /// Whether the offer to move the saved queries to a folder was turned
+    /// down or taken, so it is not made again.
+    pub(crate) queries_move_dismissed: bool,
     /// Keybinding overrides, keyed by action id. Applied to the keymap on
     /// the next launch -- see `src/keybindings.rs`.
     pub(crate) custom_keybindings: HashMap<String, String>,
@@ -113,6 +123,7 @@ pub(crate) struct Settings {
     pub(crate) show_host: bool,
     /// Whether either tree shows sizes, and whether any is read.
     pub(crate) show_sizes: bool,
+    pub(crate) files_order: crate::explorer::FilesOrder,
 }
 
 impl Settings {
@@ -134,7 +145,7 @@ impl Default for Settings {
             row_limit: Some(PREVIEW_ROW_LIMIT),
             opacity: theme::OPACITY_DEFAULT,
             theme_opacity: HashMap::new(),
-            match_system_appearance: false,
+            match_system_appearance: true,
             light_theme: theme::starting_theme(theme::Appearance::Light)
                 .name
                 .to_string(),
@@ -150,12 +161,14 @@ impl Default for Settings {
             run_unreadable: false,
             verbose_logging: false,
             welcomed: false,
+            queries_move_dismissed: false,
             custom_keybindings: HashMap::new(),
             view_mode: ViewMode::default(),
             listing_scope: ListingScope::default(),
             density: Density::default(),
             show_host: true,
             show_sizes: true,
+            files_order: crate::explorer::FilesOrder::default(),
         }
     }
 }
@@ -167,6 +180,10 @@ impl Settings {
 
     pub(crate) fn set_opacity_for(&mut self, theme: &Theme, opacity: f32) {
         let opacity = opacity.clamp(theme::OPACITY_MIN, theme::OPACITY_MAX);
+        // One entry per theme as `opacity_for` finds it: an older spelling
+        // left behind would answer again once the name changes back.
+        self.theme_opacity
+            .retain(|name, _| !name.eq_ignore_ascii_case(theme.name));
         self.theme_opacity.insert(theme.name.to_string(), opacity);
     }
 
@@ -229,7 +246,15 @@ pub(crate) fn opacity_for(
     fallback: f32,
     theme: &Theme,
 ) -> f32 {
-    theme_opacity.get(theme.name).copied().unwrap_or_else(|| {
+    // Case-blind after the exact name, as `restored_theme` finds the theme:
+    // a file whose name changed only in case keeps the opacity saved for it.
+    let saved = theme_opacity.get(theme.name).or_else(|| {
+        theme_opacity
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case(theme.name))
+            .map(|(_, opacity)| opacity)
+    });
+    saved.copied().unwrap_or_else(|| {
         if theme.is_glass && theme.appearance == theme::Appearance::Light {
             theme.default_opacity()
         } else {
@@ -367,9 +392,16 @@ pub(crate) struct Workspace {
     /// on: the welcome surface's line.
     pub(crate) welcome_notice: Option<String>,
     pub(crate) cleanup_notices: Vec<crate::db::ssm::CleanupResult>,
+    pub(crate) queries_notice: Option<query_move::QueriesNotice>,
     /// Statements written for data files opened before their profile had
     /// connected: profile id, query tab, statement. Run once it has.
     pub(crate) runs_on_connect: Vec<(String, u64, String)>,
+    /// Where the last SQL file was opened or saved, for Save As to start in.
+    /// Kept for the session only.
+    pub(crate) sql_directory: Option<PathBuf>,
+    /// What the window's edited mark was last set to, so it is set only when
+    /// it changes rather than every frame.
+    pub(crate) window_edited: bool,
     /// Why the welcome surface's name field refused what was typed: a line
     /// of its own, so a refusal never covers the notice, which may be the
     /// only word that the profiles file failed to load.
@@ -436,11 +468,19 @@ pub(crate) struct Workspace {
     pub(crate) dialog_choice: std::cell::Cell<usize>,
     /// What held the keyboard when the first dialog went up.
     pub(crate) focus_before_dialog: std::cell::RefCell<Option<FocusHandle>>,
+    /// The tab in front, by its profile's id and its own, when its file was
+    /// last looked at: a tab reaching the front by any path is looked at
+    /// once, not every frame.
+    pub(crate) file_looked_at: Option<(String, u64)>,
     /// See [`Workspace::welcome_project_focus`].
     pub(crate) welcome_project_focus: std::cell::RefCell<Vec<FocusHandle>>,
     pub(crate) update: Option<update::Update>,
     /// The launch check and the ones after it; dropped, they stop.
     update_checks: Option<gpui::Task<()>>,
+    /// [`Self::reload_themes`]; dropped with the window, it stops.
+    theme_reloads: Option<gpui::Task<()>>,
+    /// The [`theme::user::revision`] this window last wore.
+    themes_revision: u64,
     /// Something `profiles.toml` holds changed and is waiting on
     /// [`Self::remember_profiles_soon`]'s timer, so quitting writes it.
     pub(crate) profiles_unsaved: bool,
@@ -578,7 +618,10 @@ impl Workspace {
             stable_import: None,
             welcome_notice: None,
             cleanup_notices: Vec::new(),
+            queries_notice: None,
             runs_on_connect: Vec::new(),
+            sql_directory: None,
+            window_edited: false,
             project_name_error: None,
             welcome_needs_focus: true,
             welcome_url,
@@ -606,9 +649,12 @@ impl Workspace {
             dialog_in_front: std::cell::Cell::default(),
             dialog_choice: std::cell::Cell::default(),
             focus_before_dialog: std::cell::RefCell::default(),
+            file_looked_at: None,
             welcome_project_focus: std::cell::RefCell::default(),
             update: None,
             update_checks: None,
+            theme_reloads: None,
+            themes_revision: 0,
             profiles_unsaved: false,
             profiles_save: None,
         };
@@ -646,8 +692,12 @@ impl Workspace {
                     .map(|(name, opacity)| (name.clone(), restored_opacity(Some(*opacity))))
                     .collect();
                 let system = theme::Appearance::of_system(window.appearance());
+                // Older settings could save a fixed theme before the toggle existed.
                 workspace.settings.match_system_appearance =
-                    stored_settings.match_system_appearance.unwrap_or(false);
+                    stored_settings.match_system_appearance.unwrap_or(
+                        workspace.settings.match_system_appearance
+                            && stored_settings.theme.is_none(),
+                    );
                 // Through the list, so a theme gone since is named as the one
                 // it falls back to rather than as nothing at all.
                 for (side, stored) in [
@@ -699,6 +749,8 @@ impl Workspace {
                     stored_settings.welcomed,
                     !profiles.is_empty() || !unavailable.is_empty(),
                 );
+                workspace.settings.queries_move_dismissed =
+                    stored_settings.queries_move_dismissed.unwrap_or(false);
                 workspace.settings.custom_keybindings = stored_settings
                     .custom_keybindings
                     .clone()
@@ -711,6 +763,8 @@ impl Workspace {
                     Density::from_slug(stored_settings.sidebar_density.as_deref());
                 workspace.settings.show_host = stored_settings.sidebar_show_host.unwrap_or(true);
                 workspace.settings.show_sizes = stored_settings.sidebar_show_sizes.unwrap_or(true);
+                workspace.settings.files_order =
+                    crate::explorer::FilesOrder::from_slug(stored_settings.files_order.as_deref());
                 // Ahead of the restore, which must not prune grids an
                 // unavailable profile under the same id still owns.
                 workspace.unavailable = unavailable;
@@ -779,6 +833,8 @@ impl Workspace {
         // A connection nothing connects at launch gets no other rebuild, and
         // the tree would sit empty over profiles that are all there.
         workspace.rebuild_connections(cx);
+        workspace.look_at_recent_files(cx);
+        workspace.offer_to_move_queries();
 
         // After the environment's form, which takes the notice over the
         // welcome surface when there is one. A load failure's last, since it
@@ -793,6 +849,7 @@ impl Workspace {
         if workspace.settings.check_for_updates {
             workspace.update_checks = Some(Self::check_for_updates(cx));
         }
+        workspace.theme_reloads = Some(Self::reload_themes(window, cx));
 
         // A rebind capture takes the next keystroke whatever it is, and an
         // interceptor is the only place that can give it one: GPUI matches a
@@ -868,6 +925,15 @@ impl Workspace {
                 let _ = workspace.save_profiles(cx);
             }
             async {}
+        })
+        .detach();
+        // Another editor may have written the front tab's file while the
+        // window was behind it.
+        cx.observe_window_activation(window, |workspace, window, cx| {
+            if window.is_window_active() {
+                workspace.check_front_file(window, cx);
+                workspace.look_at_recent_files(cx);
+            }
         })
         .detach();
         // Window release also persists when the window closes without Quit.
@@ -1173,6 +1239,35 @@ impl Workspace {
                 cx.background_executor().timer(update::RECHECK).await;
             }
         })
+    }
+
+    /// Every [`THEME_RECHECK`], so a theme file another app or the user writes
+    /// shows without a restart.
+    fn reload_themes(window: &mut Window, cx: &mut Context<Self>) -> gpui::Task<()> {
+        cx.spawn_in(window, async move |workspace, cx| {
+            loop {
+                cx.background_executor().timer(THEME_RECHECK).await;
+                spawn_blocking(cx.background_executor(), theme::user::reload).await;
+                if workspace
+                    .update_in(cx, |workspace, window, cx| {
+                        workspace.wear_reloaded_themes(window, cx)
+                    })
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        })
+    }
+
+    /// Against the revision rather than the reload's own word, so a change
+    /// another reload -- an import's -- picked up first is still worn here.
+    pub(crate) fn wear_reloaded_themes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let revision = theme::user::revision();
+        if revision != self.themes_revision {
+            self.themes_revision = revision;
+            self.reinstall_user_theme(window, cx);
+        }
     }
 
     /// Update and restart: from [`update::State::Ready`], or again after a
@@ -1659,6 +1754,14 @@ impl Render for Workspace {
             self.menu_imports_rows = imports_rows;
             cx.set_menus(crate::app_menus(imports_rows));
         }
+        let edited = self
+            .profiles
+            .iter()
+            .any(|profile| profile.session.queries.iter().any(|tab| tab.dirty));
+        if edited != self.window_edited {
+            self.window_edited = edited;
+            window.set_window_edited(edited);
+        }
         self.track_shown_diagram(cx);
         self.settle_sidebar(window, cx);
         self.reveal_landed_column(window, cx);
@@ -1710,6 +1813,21 @@ impl Render for Workspace {
         if let Some(active @ Tab::Query(_)) = self.profile().map(|profile| profile.session.active) {
             self.hydrate_tab(active, window, cx);
         }
+        // Here for the reason the snapshot is read here: a tab reaches the
+        // front along more paths than `activate_tab`.
+        let front = self.profile().and_then(|profile| {
+            let id = profile.session.active_query_tab()?.id;
+            Some((profile.id.as_str(), id))
+        });
+        if front
+            != self
+                .file_looked_at
+                .as_ref()
+                .map(|(profile, id)| (profile.as_str(), *id))
+        {
+            self.file_looked_at = front.map(|(profile, id)| (profile.to_string(), id));
+            self.check_front_file(window, cx);
+        }
 
         // Deferred for the same reason plus one: an element has to be mounted
         // before it can take focus.
@@ -1723,13 +1841,6 @@ impl Render for Workspace {
         let take_focus = self.profile_mut().and_then(|profile| {
             if form_open {
                 return None;
-            }
-            if profile.session.naming {
-                let wanted = profile.session.save_name_needs_focus;
-                return wanted.then(|| {
-                    profile.session.save_name_needs_focus = false;
-                    Focus::Field(profile.session.save_name.clone())
-                });
             }
             if !profile.session.editor_needs_focus {
                 return None;
@@ -1805,7 +1916,6 @@ impl Render for Workspace {
 
         match take_focus {
             Some(Focus::Buffer(editor)) => editor.focus_handle(cx).focus(window, cx),
-            Some(Focus::Field(input)) => input.focus_handle(cx).focus(window, cx),
             Some(Focus::Grid(grid)) => grid.focus_handle(cx).focus(window, cx),
             Some(Focus::Structure(grid)) => grid.focus_handle(cx).focus(window, cx),
             Some(Focus::Diagram(handle)) => handle.focus(window, cx),
@@ -1926,6 +2036,7 @@ impl Render for Workspace {
                     Vec::new(),
                 ))
                 .children(self.render_cleanup_notice(t, cx))
+                .children(self.render_queries_notice(t, cx))
                 .child(self.beside_settings(self.render_welcome(window, cx).into_any_element(), cx))
                 .children(self.dialog_layer(
                     [
@@ -2645,6 +2756,7 @@ impl Render for Workspace {
 
         div()
             .id("workspace")
+            .key_context("Workspace")
             // A data file dropped anywhere on the window opens in DuckDB.
             .on_drop(cx.listener(Self::drop_files))
             .relative()
@@ -2693,6 +2805,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::open_settings))
             .on_action(cx.listener(Self::open_logs_folder))
             .on_action(cx.listener(Self::copy_diagnostics))
+            .on_action(cx.listener(Self::open_sql_files_action))
             // Unregistered under the import dialog, which stops only the
             // mouse: these act on the tab it covers, out of sight, and their
             // menu items grey out with them.
@@ -2729,6 +2842,7 @@ impl Render for Workspace {
                     .on_action(cx.listener(Self::toggle_next_join))
                     .on_action(cx.listener(Self::new_row))
                     .on_action(cx.listener(Self::save_query))
+                    .on_action(cx.listener(Self::save_query_as))
                     .on_action(cx.listener(Self::close_tab))
                     .on_action(cx.listener(Self::close_all_tabs))
                     .on_action(cx.listener(Self::go_to_column))
@@ -2821,6 +2935,7 @@ impl Render for Workspace {
                 ],
             ))
             .children(self.render_cleanup_notice(t, cx))
+            .children(self.render_queries_notice(t, cx))
             .child(self.beside_settings(main_pane, cx))
             .children(self.dialog_layer(
                 [
@@ -2829,6 +2944,7 @@ impl Render for Workspace {
                     ("import-rows", self.render_import_rows(window, cx)),
                     ("delete", self.render_delete_confirmation(cx)),
                     ("discard", self.render_discard_confirmation(cx)),
+                    ("forget-file", self.render_forget_file(cx)),
                     ("schema-export", self.render_schema_export(cx)),
                     ("pending-export", self.render_pending_export(cx)),
                     ("pending-run", self.render_pending_run(cx)),
@@ -3304,24 +3420,44 @@ mod tests {
     }
 
     #[test]
+    fn an_opacity_saved_under_one_spelling_replaces_the_others() {
+        let spelled = |name| {
+            let mut theme = Theme::black();
+            theme.name = name;
+            theme
+        };
+        let other = Theme::dark();
+        let mut settings = Settings::default();
+        settings.set_opacity_for(&other, 0.9);
+        settings.set_opacity_for(&spelled("Rewritten"), 0.6);
+        settings.set_opacity_for(&spelled("REWRITTEN"), 0.8);
+        assert_eq!(settings.opacity_for(&spelled("Rewritten")), 0.8);
+        assert_eq!(settings.opacity_for(&other), 0.9);
+        assert_eq!(settings.theme_opacity.len(), 2);
+    }
+
+    #[test]
     fn matching_the_system_wears_the_theme_picked_for_its_side() {
         use theme::Appearance::{Dark, Light};
         let mut settings = Settings::default();
         settings.set_theme_for(Light, "GitHub Light");
         settings.set_theme_for(Dark, "Dracula");
-        assert!(settings.system_theme(Dark).is_none());
-        settings.match_system_appearance = true;
         let worn = |settings: &Settings, side| settings.system_theme(side).map(|theme| theme.name);
         assert_eq!(worn(&settings, Light), Some("GitHub Light"));
         assert_eq!(worn(&settings, Dark), Some("Dracula"));
         settings.set_theme_for(Dark, "Deleted Since");
         assert_eq!(worn(&settings, Dark), Some("DBDelve Black"));
+        settings.match_system_appearance = false;
+        assert!(settings.system_theme(Dark).is_none());
     }
 
     #[test]
     fn a_list_that_outlived_a_change_to_matching_still_takes_effect() {
         use theme::Appearance::{Dark, Light};
-        let mut settings = Settings::default();
+        let mut settings = Settings {
+            match_system_appearance: false,
+            ..Settings::default()
+        };
         assert_eq!(settings.list_side(Some(Dark), Light), None);
         assert_eq!(settings.pick_target(Some(Dark), Light), (Some(Dark), true));
         assert_eq!(settings.pick_target(None, Light), (None, true));
