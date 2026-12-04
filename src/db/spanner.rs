@@ -1264,6 +1264,7 @@ impl Connection {
         Ok(Databases {
             names,
             current: Some(self.config.database.trim().to_string()),
+            left_out: 0,
         })
     }
 

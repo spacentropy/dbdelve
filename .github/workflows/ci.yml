@@ -95,8 +95,11 @@ jobs:
       # seed's (dev/spanner/seed.sh).
       dbdelve_SPANNER_EMULATOR: 127.0.0.1:59020
       dbdelve_SQLITE_PATH: ${{ github.workspace }}/dev/dbdelve_dev.db
-      # For the live_ssh_ tests; dev/ssh/setup.sh writes it.
+      # For the live_ssh_ tests, and the live_proxy_ tests' `ssh -D`;
+      # dev/ssh/setup.sh writes it.
       dbdelve_SSH_CONFIG: ${{ github.workspace }}/dev/ssh/.generated/ssh_config
+      # compose's http-proxy, for the live_proxy_ tests.
+      dbdelve_HTTP_PROXY_URL: http://dbdelve:dbdelve@127.0.0.1:58888
     steps:
       - &checkout
         name: checkout
