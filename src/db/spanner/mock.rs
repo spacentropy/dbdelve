@@ -147,16 +147,7 @@ impl Mock {
             "multiplexed",
             [Response::json(
                 200,
-                json!({"name": format!("{DATABASE}/sessions/reads")}),
-            )],
-        );
-        mock.on(
-            "POST",
-            "/sessions",
-            "{}",
-            [Response::json(
-                200,
-                json!({"name": format!("{DATABASE}/sessions/writes")}),
+                json!({"name": format!("{DATABASE}/sessions/multiplexed")}),
             )],
         );
         mock.dialect("GOOGLE_STANDARD_SQL");

@@ -301,7 +301,7 @@ impl Workspace {
                 }
             }
             // No encryption row: the service is HTTPS and always verified,
-            // and the emulator plain HTTP because that is what the field is.
+            // and an endpoint plaintext because that is what the field is.
             Fields::Instance => {
                 for (id, label, input) in [
                     ("project", "Project", &form.cloud_project),
@@ -309,7 +309,7 @@ impl Workspace {
                     ("database", "Database", &form.database),
                     ("private-key", "Key file", &form.private_key),
                     // Last, because it is blank against the real service.
-                    ("host", "Emulator", &form.host),
+                    ("host", "Endpoint", &form.host),
                 ] {
                     let control = match id {
                         "private-key" | "host" => mono_field(input),

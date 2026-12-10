@@ -17,7 +17,7 @@ post() {
 
 until curl -fsS "$api/$project/instanceConfigs" >/dev/null 2>&1; do sleep 1; done
 
-# Already seeded: the emulator outlived this container.
+# The emulator outlived this container: its tables are there already.
 if ! curl -fsS "$api/$database" >/dev/null 2>&1; then
   post "$project/instances" >/dev/null <<'JSON' || true
 {"instanceId": "dev", "instance": {"config": "emulator-config", "displayName": "dev", "nodeCount": 1}}
@@ -34,25 +34,29 @@ JSON
       "CREATE TABLE conformance (id INT64 NOT NULL, label STRING(MAX) NOT NULL, whole INT64, fraction NUMERIC, ratio FLOAT64, flag BOOL, day DATE, moment TIMESTAMP, bytes BYTES(MAX)) PRIMARY KEY (id)"
     ]}
 JSON
-  until curl -fsS "$api/$database" | grep -q '"READY"'; do sleep 1; done
-  # A single-use transaction's mutations need no transaction id to commit.
-  session=$(echo '{}' | post "$database/sessions" | sed -n 's/.*"name":"\([^"]*\)".*/\1/p')
-  post "$session:commit" >/dev/null <<'JSON'
+fi
+until curl -fsS "$api/$database" | grep -q '"READY"'; do sleep 1; done
+
+# Rows go in on every start, as upserts, so a seed cut off between the tables
+# and the commit is finished by the next one rather than marked done empty.
+# A single-use transaction's mutations need no transaction id to commit.
+session=$(echo '{}' | post "$database/sessions" | sed -n 's/.*"name":"\([^"]*\)".*/\1/p')
+post "$session:commit" >/dev/null <<'JSON'
 {
     "singleUseTransaction": {"readWrite": {}},
     "mutations": [
-      {"insert": {"table": "singers",
+      {"insertOrUpdate": {"table": "singers",
         "columns": ["id", "name", "born", "score", "raw", "tags", "doc", "ok", "f", "seen"],
         "values": [
           ["1", "it's \\ a\nb", "2020-01-02", "1.5", "YWJj", ["x", "y"], "{\"a\":1}", true, 1.25, "2020-01-02T03:04:05Z"],
           ["2", null, null, null, null, null, null, null, "NaN", null]
         ]}},
-      {"insert": {"table": "labels", "columns": ["name", "note", "rank", "made"],
+      {"insertOrUpdate": {"table": "labels", "columns": ["name", "note", "rank", "made"],
         "values": [
           ["alpha", "first", "1", "2026-01-01"],
           ["it's", "a quote in the key", "2", null]
         ]}},
-      {"insert": {"table": "conformance",
+      {"insertOrUpdate": {"table": "conformance",
         "columns": ["id", "label", "whole", "fraction", "ratio", "flag", "day", "moment", "bytes"],
         "values": [
           ["1", "alpha", "9007199254740993", "12.50", 0.5, true, "2024-02-29", "2024-02-29T12:34:56Z", "AP8="],
@@ -61,7 +65,6 @@ JSON
         ]}}
     ]}
 JSON
-fi
 
 touch /tmp/dbdelve-seeded
 exec sleep infinity

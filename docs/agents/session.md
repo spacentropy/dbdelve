@@ -541,7 +541,10 @@ The shape a change to the main pane has to fit (`session.rs`, with the
   transaction control in the queue, and no procedure call, block or
   statement sqlparser cannot read before the failure (`sql::runs_unseen`),
   since its body may have done either. An explicit `BEGIN`/`COMMIT` in the
-  selection still works, since the session holds it across submissions. And a statement that
+  selection still works, since the session holds it across submissions. Spanner
+  has no such statement, so there `sql::joined_writes` sends adjacent writes
+  as one unit (`Hooks::batched_write`, the driver's own routing), which its
+  driver runs as one transaction. And a statement that
   fails raises a Stop/Continue decision (`Session::queue_failure`) rather
   than deciding for the user, while a Cancel ends the queue without asking,
   because a cancel was already the decision.

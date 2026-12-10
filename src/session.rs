@@ -3693,7 +3693,8 @@ impl<G: Clone> Queue<G> {
         {
             return None;
         }
-        let committed = self
+        // A unit of joined writes committed every statement in it.
+        let committed: usize = self
             .done
             .iter()
             .filter(|finished| {
@@ -3702,7 +3703,12 @@ impl<G: Clone> Queue<G> {
                     QueryState::Complete { .. } | QueryState::Explained { .. }
                 )
             })
-            .count();
+            .map(|finished| {
+                sql::queued_statements(engine, &finished.sql, None)
+                    .len()
+                    .max(1)
+            })
+            .sum();
         match committed {
             0 => None,
             1 => Some("1 statement before it was already committed.".into()),
@@ -5594,6 +5600,15 @@ mod tests {
                 (insert, complete())
             ])
             .committed_note(engine, false),
+            Some("2 statements before it were already committed.".into())
+        );
+        // Spanner's joined writes went as one unit, and it committed them all.
+        assert_eq!(
+            queue(vec![
+                (&format!("{insert};\n{insert}"), complete()),
+                (insert, failed())
+            ])
+            .committed_note(Engine::Spanner, false),
             Some("2 statements before it were already committed.".into())
         );
         // A transaction open, or a session setting that may have turned

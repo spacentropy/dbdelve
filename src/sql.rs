@@ -71,14 +71,6 @@ impl Buffer {
                 .into_iter()
                 .flat_map(|batch| tsql_statements(sql, batch))
                 .collect(),
-            // A buffer the tokenizer cannot read whole is mid-typing; the
-            // grammar recovers from what it cannot read.
-            Syntax::Sql if engine.spec().sql.statement_split == StatementSplit::Tokens => {
-                located_tokens(parser(engine.spec().sql.parser_dialect).as_ref(), sql).map_or_else(
-                    || statements_in(&as_grammar_reads(engine, sql)),
-                    |tokens| between_semicolons(&tokens),
-                )
-            }
             Syntax::Sql => statements_in(&as_grammar_reads(engine, sql)),
             Syntax::Mongo => crate::mql::statements(sql),
             Syntax::Redis => crate::redis_cmd::statements(sql),
@@ -175,6 +167,30 @@ pub(crate) fn queued_statements(
         .into_iter()
         .filter(|range| range.start < selection.end && selection.start < range.end)
         .collect()
+}
+
+/// The units a run of a selection sends, its adjacent writes joined into one
+/// submission where the driver runs that as one transaction and no statement
+/// opens one (`Hooks::batched_write`): there a selection of writes would
+/// otherwise commit a statement at a time, with nothing the user could type
+/// to stop it.
+pub(crate) fn joined_writes(
+    engine: Engine,
+    sql: &str,
+    units: Vec<Range<usize>>,
+) -> Vec<Range<usize>> {
+    let Some(is_write) = engine.spec().hooks.batched_write else {
+        return units;
+    };
+    let mut joined: Vec<(Range<usize>, bool)> = Vec::new();
+    for unit in units {
+        let write = is_write(&sql[unit.clone()]);
+        match joined.last_mut() {
+            Some((previous, true)) if write => previous.end = unit.end,
+            _ => joined.push((unit, write)),
+        }
+    }
+    joined.into_iter().map(|(unit, _)| unit).collect()
 }
 
 /// How many result sets one submission of `sql` is expected to return: the
@@ -2776,12 +2792,14 @@ fn trim_range(sql: &str, range: Range<usize>) -> Option<Range<usize>> {
 
 /// `sql` blanked, byte for byte, wherever the engine's tokenizer reads a
 /// comment or a string the grammar would read otherwise: a `#` or `//`
-/// comment, and the inside of a literal or quoted name holding a backslash.
+/// comment, and the inside of a literal or quoted name holding a backslash
+/// or written between tripled quotes.
 ///
 /// The grammar knows only `--` comments and doubled quotes. On MySQL a `'` in
 /// `# don't` or the `\'` of `'O\'Brien'` opened a string it never closed, so
 /// every `;` after it separated nothing and the rest of the buffer ran as one
-/// statement. Blanked to the same length, every range still points into `sql`.
+/// statement, and so did the lone `'` inside a dialect's `'''it's'''`. Blanked
+/// to the same length, every range still points into `sql`.
 fn as_grammar_reads(engine: Engine, sql: &str) -> Cow<'_, str> {
     let Some(dialect) = dialect(engine) else {
         return Cow::Borrowed(sql);
@@ -2803,10 +2821,12 @@ fn as_grammar_reads(engine: Engine, sql: &str) -> Cow<'_, str> {
                 range
             }
             Token::Whitespace(_) => continue,
-            _ if text.contains('\\') => match quoted_interior(text) {
-                Some(inside) => range.start + inside.start..range.start + inside.end,
-                None => continue,
-            },
+            _ if ["\\", "'''", "\"\"\""].iter().any(|s| text.contains(s)) => {
+                match quoted_interior(text) {
+                    Some(inside) => range.start + inside.start..range.start + inside.end,
+                    None => continue,
+                }
+            }
             _ => continue,
         };
         let bytes = masked.get_or_insert_with(|| sql.as_bytes().to_vec());
@@ -6398,7 +6418,7 @@ pub(crate) fn format(engine: Engine, sql: &str) -> Result<String, &'static str> 
 
 /// One statement as `sqlformat` lays it out, except a pipe query's operators,
 /// which each lead a line of their own with their `|>`: `sqlformat` leaves the
-/// `|>` at the end of the line before. Only GoogleSQL's tokenizer reads one.
+/// `|>` at the end of the line before.
 fn laid_out(
     sql: &str,
     statement: Range<usize>,
@@ -6408,10 +6428,10 @@ fn laid_out(
     let format = |text: &str| sqlformat::format(text, &sqlformat::QueryParams::default(), options);
     let mut depth = 0usize;
     let mut cuts = Vec::new();
-    for (token, range) in tokens
-        .iter()
-        .filter(|(_, range)| statement.start <= range.start && range.end <= statement.end)
-    {
+    // Tokens are in buffer order, so the statement's are one run of them.
+    let from = tokens.partition_point(|(_, range)| range.start < statement.start);
+    let to = tokens.partition_point(|(_, range)| range.end <= statement.end);
+    for (token, range) in &tokens[from..to.max(from)] {
         match token {
             Token::LParen => depth += 1,
             Token::RParen => depth = depth.saturating_sub(1),
@@ -7459,6 +7479,32 @@ mod tests {
         );
     }
 
+    /// Spanner has no `BEGIN`, so adjacent writes go as one submission, which
+    /// its driver applies whole or not at all; a read between them, or a
+    /// schema change, still goes on its own.
+    #[test]
+    fn a_spanner_selection_joins_adjacent_writes() {
+        let sql = "UPDATE t SET a = 1 WHERE k = 1;\nINSERT INTO t (k) VALUES (2);\n\
+                   SELECT * FROM t;\nDELETE FROM t WHERE k = 1;\nCREATE INDEX i ON t (a)";
+        let units = |engine| {
+            joined_writes(engine, sql, queued_statements(engine, sql, None))
+                .into_iter()
+                .map(|range| &sql[range])
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            units(Engine::Spanner),
+            vec![
+                "UPDATE t SET a = 1 WHERE k = 1;\nINSERT INTO t (k) VALUES (2)",
+                "SELECT * FROM t",
+                "DELETE FROM t WHERE k = 1",
+                "CREATE INDEX i ON t (a)",
+            ]
+        );
+        // An engine whose user can bracket a selection keeps a unit apiece.
+        assert_eq!(units(Engine::Postgres).len(), 5);
+    }
+
     #[test]
     fn a_queue_on_sql_server_never_runs_the_go_line() {
         let sql = "SELECT 1;\nGO\nSELECT 2;";
@@ -7720,14 +7766,10 @@ mod tests {
             "BEGIN SELECT 1; SELECT 2; END",
             "SELECT 1\nGO\nSELECT 2",
         ] {
-            // Spanner is cut by its tokenizer: GoogleSQL has no block to
-            // hold a `;`, and its quoting is not the grammar's.
-            for engine in Engine::ALL.into_iter().filter(|e| {
-                !matches!(
-                    e,
-                    Engine::SqlServer | Engine::MongoDb | Engine::Redis | Engine::Spanner
-                )
-            }) {
+            for engine in Engine::ALL
+                .into_iter()
+                .filter(|e| !matches!(e, Engine::SqlServer | Engine::MongoDb | Engine::Redis))
+            {
                 assert_eq!(
                     Buffer::for_engine(engine, sql).statements(),
                     Buffer::parse(sql).statements(),

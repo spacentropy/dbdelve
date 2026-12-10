@@ -235,7 +235,7 @@ in the graph.
   every other engine's work stalled behind. A Cancel gets a thread of its own
   (`workspace::spawn_cancel`), so it never queues behind the statements it
   stops. A driver that is async (Postgres, SQL Server,
-  MongoDB) owns a tokio runtime per connection, and DBDelve blocks on it from
+  MongoDB, Spanner's gRPC) owns a tokio runtime per connection, and DBDelve blocks on it from
   that thread. Nothing that leaves `src/db/` is a future.
 
 ## Build, run and check

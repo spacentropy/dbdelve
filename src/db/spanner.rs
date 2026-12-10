@@ -1,9 +1,11 @@
-//! Google Cloud Spanner, over its REST API.
+//! Google Cloud Spanner, over its REST API, or over gRPC where the server
+//! serves nothing else (Spanner Omni).
 //!
-//! No gRPC and no client library: Google's Rust clients are tokio futures,
-//! which panic on GPUI's executor, and the REST surface is the same service
-//! spoken as JSON. So this is a blocking `ureq` client in the manner of
-//! `snowflake.rs`, with a token it signs or exchanges itself.
+//! No client library: Google's Rust clients are tokio futures, which panic on
+//! GPUI's executor, and the REST surface is the same service spoken as JSON.
+//! So this is a blocking `ureq` client in the manner of `snowflake.rs`, with a
+//! token it signs or exchanges itself. gRPC carries the same JSON
+//! (`spanner/grpc.rs`), so only the transport differs.
 //!
 //! Stateless autocommit. Each submission is its own transaction: a read in a
 //! single-use read-only one, a write in a read-write one committed at once,
@@ -11,11 +13,13 @@
 //! statements, so a typed one gets the server's own error.
 
 mod auth;
+mod grpc;
 #[cfg(test)]
 mod mock;
 
 use std::collections::HashMap;
 use std::io::Read;
+use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -55,8 +59,9 @@ pub struct SpannerConfig {
     /// application default credentials. A path and not a secret, so it lives
     /// in the profile and the Keychain holds nothing for this engine.
     pub private_key: String,
-    /// The emulator's REST address, `host:port`, or blank for the service.
-    /// Plain HTTP because the field says emulator, never because the host
+    /// The emulator's REST address, `host:port`; `grpc://host:port` for a
+    /// server spoken to over gRPC, such as Spanner Omni; or blank for the
+    /// service. Plaintext because the field says so, never because the host
     /// looks local (hard rule 3).
     pub emulator: String,
     /// Seconds, or 0 for no bound. The client's, on the response: Spanner
@@ -195,14 +200,52 @@ pub(super) fn changes_schema(sql: &str) -> bool {
         .any(|statement| route(statement) == Route::Ddl)
 }
 
+/// A statement `submit` runs with the writes beside it in one transaction.
+pub(super) fn is_write(statement: &str) -> bool {
+    route(statement) == Route::Write
+}
+
 /// The statements of a submission, each without the `;` that separates it:
 /// the DDL endpoint refuses one, and each API takes one statement a request.
+/// Each keeps the comments between it and that `;`, and the first everything
+/// before it, so a statement selected alone goes as typed and a position the
+/// server reports counts from where the selection starts.
 fn statements(sql: &str) -> Vec<&str> {
-    Buffer::for_engine(Engine::Spanner, sql)
+    let ranges = Buffer::for_engine(Engine::Spanner, sql)
         .statements()
+        .to_vec();
+    let mut start = 0;
+    let mut statements = Vec::with_capacity(ranges.len());
+    for (index, range) in ranges.iter().enumerate() {
+        let gap = range.end..ranges.get(index + 1).map_or(sql.len(), |next| next.start);
+        let (end, next) = match separators(&sql[gap.clone()]) {
+            Some(cut) => (gap.start + cut.start, gap.start + cut.end),
+            None => (gap.end, gap.end),
+        };
+        let statement = sql[start..end].trim_end();
+        statements.push(if index == 0 {
+            statement
+        } else {
+            statement.trim_start()
+        });
+        start = next;
+    }
+    statements
+}
+
+/// From the first `;` in `gap`, the comments and separators between two
+/// statements, to just past its last: `None` without one.
+fn separators(gap: &str) -> Option<Range<usize>> {
+    let tokens = Tokenizer::new(&BigQueryDialect {}, gap)
+        .tokenize_with_location()
+        .ok()?;
+    let mut semicolons = tokens
         .iter()
-        .map(|range| &sql[range.clone()])
-        .collect()
+        .filter(|token| token.token == Token::SemiColon)
+        .map(|token| offset(gap, token.span.start.line, token.span.start.column));
+    let first = semicolons.next()??;
+    let last = semicolons.next_back().unwrap_or(Some(first))?;
+    Some(first..last + 1)
 }
 
 /// What the server said, with what a retry needs to know.
@@ -269,7 +312,12 @@ fn error_of(body: &Value, sql: Option<&str>) -> Option<Refused> {
 fn position(message: &str, sql: &str) -> Option<usize> {
     let at = message.rfind("[at ")?;
     let (line, column) = message[at + 4..].split_once(']')?.0.split_once(':')?;
-    let (line, column): (usize, usize) = (line.parse().ok()?, column.parse().ok()?);
+    offset(sql, line.parse().ok()?, column.parse().ok()?)
+}
+
+/// The byte offset in `sql` of a line and a column of chars, both from 1.
+fn offset(sql: &str, line: u64, column: u64) -> Option<usize> {
+    let (line, column) = (usize::try_from(line).ok()?, usize::try_from(column).ok()?);
     let start = sql
         .split_inclusive('\n')
         .take(line.checked_sub(1)?)
@@ -282,6 +330,8 @@ fn position(message: &str, sql: &str) -> Option<usize> {
     Some(start + offset)
 }
 
+const CUT_OFF: &str = "The result from Spanner was cut off part way.";
+
 /// The top-level JSON objects of a response body, read as they arrive: the
 /// service streams a JSON array of results, the emulator one object a line.
 /// A `result` wrapper is taken off, and an `error` element ends the stream.
@@ -289,6 +339,8 @@ struct Messages<R> {
     reader: R,
     buffer: Vec<u8>,
     ended: bool,
+    /// Whether the body opened as the service's array, once a byte says.
+    array: Option<bool>,
 }
 
 impl<R: Read> Messages<R> {
@@ -297,6 +349,7 @@ impl<R: Read> Messages<R> {
             reader,
             buffer: Vec::new(),
             ended: false,
+            array: None,
         }
     }
 
@@ -315,11 +368,17 @@ impl<R: Read> Messages<R> {
                 return Ok(Some(result.unwrap_or(object)));
             }
             if self.ended {
-                return match self.buffer.iter().all(|byte| b" \t\r\n[],".contains(byte)) {
+                let tidy = self.buffer.iter().all(|byte| b" \t\r\n[],".contains(byte));
+                // An array is whole only at its `]`: a body cut between two
+                // objects is otherwise as tidy as one that ended.
+                let closed = match self.array {
+                    Some(true) => self.buffer.contains(&b']'),
+                    Some(false) => true,
+                    None => false,
+                };
+                return match tidy && closed {
                     true => Ok(None),
-                    false => Err(plain_error(
-                        "The result from Spanner was cut off part way.".into(),
-                    )),
+                    false => Err(plain_error(CUT_OFF.into())),
                 };
             }
             let mut chunk = [0; 16 * 1024];
@@ -329,6 +388,28 @@ impl<R: Read> Messages<R> {
             })?;
             self.ended = read == 0;
             self.buffer.extend_from_slice(&chunk[..read]);
+            if self.array.is_none() {
+                self.array = self
+                    .buffer
+                    .iter()
+                    .find(|byte| !byte.is_ascii_whitespace())
+                    .map(|&byte| byte == b'[');
+            }
+        }
+    }
+}
+
+/// Where a statement's results are read from: REST's body or gRPC's messages.
+enum Source {
+    Rest(Messages<ureq::BodyReader<'static>>),
+    Grpc(grpc::Stream),
+}
+
+impl Source {
+    fn next(&mut self) -> Result<Option<Value>, Refused> {
+        match self {
+            Self::Rest(messages) => messages.next().map_err(Refused::from),
+            Self::Grpc(stream) => stream.next(),
         }
     }
 }
@@ -445,7 +526,22 @@ fn render(value: Value, kind: &Value) -> Option<String> {
         Value::Null => None,
         Value::String(text) => Some(text),
         Value::Array(_) | Value::Object(_) => Some(nested(&value, kind)),
+        Value::Number(number) => Some(number_text(&number)),
         other => Some(other.to_string()),
+    }
+}
+
+/// A number as written, but a whole float as an integer: REST's `3` and gRPC's
+/// `3.0` are the same `FLOAT64`. Only below 2^53, where a float holds every
+/// integer exactly.
+fn number_text(number: &serde_json::Number) -> String {
+    match number.as_f64() {
+        Some(float)
+            if number.is_f64() && float.fract() == 0.0 && float.abs() < 9_007_199_254_740_992.0 =>
+        {
+            (float as i64).to_string()
+        }
+        _ => number.to_string(),
     }
 }
 
@@ -475,10 +571,13 @@ fn nested(value: &Value, kind: &Value) -> String {
                 .collect::<Vec<_>>()
                 .join(", ")
         ),
+        // A float arrives as a string only when it is NaN or an infinity, which
+        // JSON has no number for.
         Value::String(text) => match code {
-            "INT64" | "NUMERIC" | "FLOAT64" | "FLOAT32" => text.clone(),
+            "INT64" | "NUMERIC" => text.clone(),
             _ => Value::from(text.as_str()).to_string(),
         },
+        Value::Number(number) => number_text(number),
         other => other.to_string(),
     }
 }
@@ -488,6 +587,18 @@ struct Streamed {
     result: QueryResult,
     /// The transaction a `begin` opened.
     transaction: Option<String>,
+    /// The latest precommit token, which a read-write transaction on a
+    /// multiplexed session commits with.
+    precommit: Option<Value>,
+}
+
+/// Of two precommit tokens, the one with the higher `seqNum`: the server
+/// takes only its latest at commit.
+fn latest(kept: Option<Value>, token: Option<&Value>) -> Option<Value> {
+    // On a tie the newer: `max_by_key` keeps the last of equals.
+    kept.into_iter()
+        .chain(token.cloned())
+        .max_by_key(|token| token["seqNum"].as_i64().unwrap_or_default())
 }
 
 /// Takes a run's handle back out of its token, and its watch out of the
@@ -563,6 +674,8 @@ pub struct Connection {
     config: Arc<SpannerConfig>,
     /// `https://spanner.googleapis.com/v1/`, or the emulator's.
     base: Arc<str>,
+    /// Where the base is `grpc://`, what carries every call instead.
+    grpc: Option<Arc<grpc::Grpc>>,
     /// `projects/{p}/instances/{i}/databases/{d}`.
     database: Arc<str>,
     agent: Agent,
@@ -570,8 +683,9 @@ pub struct Connection {
     read_only: Arc<AtomicBool>,
     /// The multiplexed session every read shares: it takes any number at once.
     reads: Arc<Mutex<Option<String>>>,
-    /// A regular session for writes, held for the whole of one: a session
-    /// takes one transaction at a time, and the emulator one in all.
+    /// A multiplexed session for writes, held for the whole of one, so a
+    /// connection's writes go one at a time: the emulator takes one in all.
+    /// Multiplexed because Spanner Omni has no other kind.
     writes: Arc<Mutex<Option<String>>>,
     running: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
 }
@@ -581,6 +695,11 @@ impl Connection {
         let emulator = config.emulator.trim();
         match emulator {
             "" => Self::open_at(config, SERVICE, auth::credential(&config.private_key)?),
+            // shortcut: plaintext and signed by nothing, which fits Omni's
+            // single server; a deployment with TLS or passwords needs both.
+            grpc if grpc.starts_with("grpc://") => {
+                Self::open_at(config, grpc, auth::Credential::Emulator)
+            }
             emulator => Self::open_at(
                 config,
                 &format!("http://{emulator}/v1/"),
@@ -608,10 +727,15 @@ impl Connection {
             true => http::tls_config(SslMode::VerifyFull, None)?,
             false => TlsConfig::default(),
         };
+        let grpc = match base.strip_prefix("grpc://") {
+            Some(authority) => Some(Arc::new(grpc::Grpc::new(authority)?)),
+            None => None,
+        };
         let connection = Self {
             database: config.database_path().into(),
             config: Arc::new(config.clone()),
             base: base.into(),
+            grpc,
             agent: http::watched_agent(tls, None, Bounds::internal()),
             auth: Arc::new(Auth::new(credential)),
             read_only: Arc::default(),
@@ -685,7 +809,7 @@ impl Connection {
         fetch: Fetch,
     ) -> Result<QueryResult, DbError> {
         let _held = fetch.hold()?;
-        let run = Run::new(Bounds::user(self.config.statement_timeout));
+        let run = Run::new(Bounds::exact(self.config.statement_timeout));
         let _running = Running::register(cancel, &self.running, &run.abort)?;
         self.submit(sql, &run, fetch)
     }
@@ -758,13 +882,14 @@ impl Connection {
                 run,
                 fetch,
                 fetch.reads_only,
+                &mut None,
             )
         };
-        let session = self.session(&mut lock(&self.reads), true, run)?;
+        let session = self.session(&mut lock(&self.reads), run)?;
         let streamed = match attempt(&session) {
             Err(refused) if refused.session_gone() => {
                 self.forget(&self.reads, &session);
-                attempt(&self.session(&mut lock(&self.reads), true, run)?)
+                attempt(&self.session(&mut lock(&self.reads), run)?)
             }
             streamed => streamed,
         };
@@ -783,7 +908,7 @@ impl Connection {
         let mut pause = Duration::from_millis(50);
         let mut tries = 0;
         loop {
-            let session = self.session(&mut slot, false, run)?;
+            let session = self.session(&mut slot, run)?;
             match self.write_once(&session, statements, run, fetch) {
                 Err(refused) if refused.session_gone() && tries == 0 => *slot = None,
                 Err(refused) if refused.aborted() && tries + 1 < ABORTED_TRIES => {
@@ -807,13 +932,35 @@ impl Connection {
         fetch: Fetch,
     ) -> Result<QueryResult, Refused> {
         let begin = json!({"begin": {"readWrite": {}}});
+        let mut begun = None;
+        let streamed = match statements {
+            // Drained and counted past the limit: the rows are a write's.
+            [statement] => self.stream(
+                session,
+                statement,
+                begin,
+                Some(1),
+                run,
+                fetch,
+                false,
+                &mut begun,
+            ),
+            _ => self.batch(session, statements, begin, run),
+        };
         let Streamed {
             mut result,
             transaction,
-        } = match statements {
-            // Drained and counted past the limit: the rows are a write's.
-            [statement] => self.stream(session, statement, begin, Some(1), run, fetch, false)?,
-            _ => self.batch(session, statements, begin, run)?,
+            precommit,
+        } = match streamed {
+            Ok(streamed) => streamed,
+            // A stream cut off after its transaction began, by Cancel or
+            // otherwise, would hold that transaction's locks till it expired.
+            Err(refused) => {
+                if let Some(transaction) = &begun {
+                    self.rollback(session, transaction);
+                }
+                return Err(refused);
+            }
         };
         let transaction = transaction.ok_or_else(|| {
             Refused::from(plain_error(
@@ -828,14 +975,30 @@ impl Connection {
             return Err(plain_error(CANCELLED.into()).into());
         }
         // Unwatched: a commit cut off part way leaves nobody knowing whether
-        // it landed.
-        self.call(
-            "POST",
-            &format!("{session}:commit"),
-            Some(&json!({"transactionId": transaction})),
-        )?;
-        result.elapsed = Duration::ZERO;
-        Ok(result)
+        // it landed. A commit answered with a newer precommit token instead
+        // of a timestamp has not landed, and is made again with that token.
+        let mut token = precommit;
+        for _ in 0..ABORTED_TRIES {
+            let mut body = json!({"transactionId": transaction});
+            if let Some(token) = &token {
+                body["precommitToken"] = token.clone();
+            }
+            let answer = self.call("POST", &format!("{session}:commit"), Some(&body))?;
+            match answer.get("precommitToken") {
+                Some(newer) if answer.get("commitTimestamp").is_none() => {
+                    token = Some(newer.clone());
+                }
+                _ => {
+                    result.elapsed = Duration::ZERO;
+                    return Ok(result);
+                }
+            }
+        }
+        self.rollback(session, &transaction);
+        Err(plain_error(
+            "Spanner kept asking for the commit again; it was rolled back instead.".into(),
+        )
+        .into())
     }
 
     /// Several DML statements as one batch in one transaction. A statement
@@ -869,9 +1032,17 @@ impl Connection {
             .first()
             .and_then(|set| set["metadata"]["transaction"]["id"].as_str())
             .map(str::to_string);
-        if let Some(mut refused) = error_of(&answer["status"], None)
-            .filter(|_| answer["status"]["code"].as_i64().unwrap_or_default() != 0)
-        {
+        // The code decides, not the message, which is optional: and a batch
+        // short of a result set per statement did not all run either.
+        let code = answer["status"]["code"].as_i64().unwrap_or_default();
+        if code != 0 || sets.len() < statements.len() {
+            let mut refused = error_of(&answer["status"], None).unwrap_or_else(|| Refused {
+                status: status_name(code).to_string(),
+                error: plain_error(format!(
+                    "Spanner stopped the batch with status {code} and said nothing more \
+                     about why."
+                )),
+            });
             if let Some(transaction) = &transaction {
                 self.rollback(session, transaction);
             }
@@ -899,6 +1070,7 @@ impl Connection {
                 ..QueryResult::default()
             },
             transaction,
+            precommit: answer.get("precommitToken").cloned(),
         })
     }
 
@@ -959,16 +1131,11 @@ impl Connection {
     }
 
     /// The session in `slot`, made if there is none.
-    fn session(
-        &self,
-        slot: &mut Option<String>,
-        multiplexed: bool,
-        run: &Run,
-    ) -> Result<String, DbError> {
+    fn session(&self, slot: &mut Option<String>, run: &Run) -> Result<String, DbError> {
         if let Some(session) = slot.as_ref() {
             return Ok(session.clone());
         }
-        let session = self.create_session(multiplexed, run)?;
+        let session = self.create_session(run)?;
         *slot = Some(session.clone());
         Ok(session)
     }
@@ -981,11 +1148,10 @@ impl Connection {
         }
     }
 
-    fn create_session(&self, multiplexed: bool, run: &Run) -> Result<String, DbError> {
-        let body = match multiplexed {
-            true => json!({"session": {"multiplexed": true}}),
-            false => json!({}),
-        };
+    /// A multiplexed session, the one kind every Spanner takes: Omni has no
+    /// other.
+    fn create_session(&self, run: &Run) -> Result<String, DbError> {
+        let body = json!({"session": {"multiplexed": true}});
         let _watching = run.watch.enter();
         let session = self
             .json(
@@ -1004,7 +1170,9 @@ impl Connection {
 
     /// One statement through `executeStreamingSql`, its rows kept as `fetch`
     /// asks. Past the limit a `stoppable` read ends there; otherwise the rest
-    /// are read and counted.
+    /// are read and counted. A transaction `transaction` begins lands in
+    /// `begun` as soon as it is named, so a failure after that can still end
+    /// it.
     #[allow(clippy::too_many_arguments)]
     fn stream(
         &self,
@@ -1015,6 +1183,7 @@ impl Connection {
         run: &Run,
         fetch: Fetch,
         stoppable: bool,
+        begun: &mut Option<String>,
     ) -> Result<Streamed, Refused> {
         let started = Instant::now();
         let mut body = json!({"sql": sql, "transaction": transaction});
@@ -1022,19 +1191,19 @@ impl Connection {
             body["seqno"] = json!(seqno.to_string());
         }
         let _watching = run.watch.enter();
-        let response = self
-            .send(
-                "POST",
-                &format!("{session}:executeStreamingSql"),
-                Some(&body),
-                run.bounds,
-                Some(sql),
-            )
-            .map_err(|refused| self.cancelled(run, refused))?;
-        let mut messages = Messages::new(response.into_body().into_reader());
+        let path = format!("{session}:executeStreamingSql");
+        let mut messages = match &self.grpc {
+            Some(grpc) => grpc
+                .stream("POST", &path, Some(&body), run.bounds.limit(), Some(sql))
+                .map(Source::Grpc),
+            None => self
+                .send("POST", &path, Some(&body), run.bounds, Some(sql))
+                .map(|response| Source::Rest(Messages::new(response.into_body().into_reader()))),
+        }
+        .map_err(|refused| self.cancelled(run, refused))?;
+        let mut precommit = None;
         let mut result = QueryResult::default();
         let mut kinds: Vec<Value> = Vec::new();
-        let mut transaction = None;
         let mut pending: Vec<Value> = Vec::new();
         let mut chunked = false;
         let (mut returned, mut kept, mut filled, mut stopped) = (0, 0, None, false);
@@ -1042,8 +1211,12 @@ impl Connection {
         loop {
             let mut message = match messages.next() {
                 Ok(Some(message)) => message,
+                // A row or a chunked value still open means the body stopped short.
+                Ok(None) if chunked || !pending.is_empty() => {
+                    return Err(self.cancelled(run, plain_error(CUT_OFF.into()).into()));
+                }
                 Ok(None) => break,
-                Err(error) => return Err(self.cancelled(run, error.into())),
+                Err(error) => return Err(self.cancelled(run, error)),
             };
             if let Some(refused) = message
                 .get("error")
@@ -1053,7 +1226,7 @@ impl Connection {
             }
             if let Some(metadata) = message.get("metadata") {
                 if let Some(id) = metadata["transaction"]["id"].as_str() {
-                    transaction = Some(id.to_string());
+                    *begun = Some(id.to_string());
                 }
                 if kinds.is_empty()
                     && let Some(declared) = metadata["rowType"]["fields"].as_array()
@@ -1071,6 +1244,7 @@ impl Connection {
                     }
                 }
             }
+            precommit = latest(precommit, message.get("precommitToken"));
             if let Some(count) = message["stats"]["rowCountExact"].as_str() {
                 result.rows_affected = count.parse().ok();
             }
@@ -1131,7 +1305,8 @@ impl Connection {
         };
         Ok(Streamed {
             result,
-            transaction,
+            transaction: begun.clone(),
+            precommit,
         })
     }
 
@@ -1158,6 +1333,9 @@ impl Connection {
         bounds: Bounds,
         sql: Option<&str>,
     ) -> Result<Value, Refused> {
+        if let Some(grpc) = &self.grpc {
+            return grpc.unary(method, path, body, bounds.limit());
+        }
         let mut response = self.send(method, path, body, bounds, sql)?;
         let bytes = response
             .body_mut()
@@ -1494,6 +1672,25 @@ impl Connection {
                     "The rows cannot be written back: their key, {}, has no literal DBDelve \
                      writes.",
                     unwritable.join(", ")
+                )),
+            );
+        }
+        // The grid names a row only through `columns`, which holds what can be
+        // set, so a key the server computes would leave every row unnamed.
+        // shortcut: such a table stays read-only; editing it needs `EditTarget`
+        // to carry key names apart from settable columns.
+        let generated: Vec<&str> = key
+            .iter()
+            .filter(|name| type_of(name).is_some_and(|(_, generated)| generated))
+            .map(String::as_str)
+            .collect();
+        if !generated.is_empty() {
+            return (
+                None,
+                Some(format!(
+                    "The rows cannot be written back: their key, {}, is generated, and \
+                     DBDelve does not yet edit a row named by a generated column.",
+                    generated.join(", ")
                 )),
             );
         }
@@ -1837,6 +2034,25 @@ mod dialect {
             .collect()
     }
 
+    /// What each request carries: a statement's own comments, never a `;`,
+    /// including one inside a comment, and the first as typed from its start.
+    #[test]
+    fn a_submission_is_sent_with_its_comments_and_without_its_separators() {
+        assert_eq!(
+            super::statements("/* ticket 42 */ SELECT 1 -- why"),
+            ["/* ticket 42 */ SELECT 1 -- why"]
+        );
+        assert_eq!(
+            super::statements(
+                "  -- a\nUPDATE t SET a = 1 /* x */; /* b; c */ ;\n# d\nDELETE FROM t WHERE k = 1; -- done"
+            ),
+            [
+                "  -- a\nUPDATE t SET a = 1 /* x */",
+                "# d\nDELETE FROM t WHERE k = 1"
+            ]
+        );
+    }
+
     #[test]
     fn a_buffer_is_cut_where_googlesql_ends_a_statement() {
         for (sql, statements) in [
@@ -1863,14 +2079,15 @@ mod dialect {
                 "@{OPTIMIZER_VERSION=7} SELECT 1; SELECT 2",
                 &["@{OPTIMIZER_VERSION=7} SELECT 1", "SELECT 2"],
             ),
-            // The grammar ends a string at `\'`, and reads `#` as an operator.
+            // The grammar ends a string at `\'` and at the lone `'` of a
+            // triple-quoted one, and reads `#` as an operator.
             (
                 r"SELECT 'it\'s; x'; SELECT 2",
                 &[r"SELECT 'it\'s; x'", "SELECT 2"],
             ),
             (
-                "SELECT '''a; b'''; SELECT 2",
-                &["SELECT '''a; b'''", "SELECT 2"],
+                "SELECT '''it's; x'''; SELECT 2",
+                &["SELECT '''it's; x'''", "SELECT 2"],
             ),
             ("SELECT 1 # c; d\n; SELECT 2", &["SELECT 1", "SELECT 2"]),
         ] {
@@ -1974,10 +2191,14 @@ mod live {
     const LIVE: &str =
         "requires the development emulator configured through dbdelve_SPANNER_EMULATOR";
 
+    /// The emulator's project and instance unless the environment names
+    /// others: Spanner Omni's are both `default`.
     fn config() -> SpannerConfig {
+        let named =
+            |name, otherwise: &str| std::env::var(name).unwrap_or_else(|_| otherwise.into());
         SpannerConfig {
-            project: "dbdelve-dev".into(),
-            instance: "dev".into(),
+            project: named("dbdelve_SPANNER_PROJECT", "dbdelve-dev"),
+            instance: named("dbdelve_SPANNER_INSTANCE", "dev"),
             database: "dbdelve_dev".into(),
             emulator: std::env::var("dbdelve_SPANNER_EMULATOR")
                 .expect("dbdelve_SPANNER_EMULATOR is required"),
@@ -2669,6 +2890,11 @@ mod offline {
             render(json!("NaN"), &json!({"code": "FLOAT64"})).as_deref(),
             Some("NaN")
         );
+        let floats = json!({"code": "ARRAY", "arrayElementType": {"code": "FLOAT64"}});
+        assert_eq!(
+            render(json!([1.5, "NaN", "-Infinity"]), &floats).as_deref(),
+            Some(r#"[1.5, "NaN", "-Infinity"]"#)
+        );
         assert_eq!(render(Value::Null, &json!({"code": "STRING"})), None);
     }
 
@@ -2694,7 +2920,7 @@ mod offline {
         );
         assert_eq!(
             sent.target,
-            format!("{DATABASE}/sessions/reads:executeStreamingSql")
+            format!("{DATABASE}/sessions/multiplexed:executeStreamingSql")
         );
     }
 
@@ -2773,6 +2999,35 @@ mod offline {
         );
         let error = run(&emulated(&mock), "SELECT x FROM t").expect_err("cut");
         assert!(error.message.contains("cut off"), "{}", error.message);
+    }
+
+    #[test]
+    fn a_stream_cut_at_a_message_boundary_is_an_error() {
+        let header = metadata(&[("x", "INT64"), ("y", "STRING")]);
+        let bodies = [
+            // The service's array, its `]` never arriving.
+            format!("[{header},\n{{\"values\": [\"1\", \"a\"]}}"),
+            // Half a row.
+            format!("[{header},\n{{\"values\": [\"1\"]}}]"),
+            // A value promised more chunks that never came.
+            format!("[{header},\n{{\"values\": [\"1\", \"a\"], \"chunkedValue\": true}}]"),
+            String::new(),
+        ];
+        for body in bodies {
+            let mock = Mock::start();
+            mock.on(
+                "POST",
+                ":executeStreamingSql",
+                "FROM t",
+                [Response::text(200, &body)],
+            );
+            let error = run(&emulated(&mock), "SELECT x, y FROM t").expect_err(&body);
+            assert!(
+                error.message.contains("cut off"),
+                "{body}: {}",
+                error.message
+            );
+        }
     }
 
     fn numbers(count: usize) -> Vec<Value> {
@@ -2902,7 +3157,8 @@ mod offline {
                 Framing::Array,
                 &[
                     json!({"metadata": {"rowType": {}, "transaction": {"id": "dHg="}},
-                         "stats": {"rowCountExact": "1"}}),
+                         "stats": {"rowCountExact": "1"},
+                         "precommitToken": {"precommitToken": "cDI=", "seqNum": 2}}),
                 ],
             )],
         );
@@ -2916,7 +3172,7 @@ mod offline {
     }
 
     #[test]
-    fn a_write_runs_in_a_read_write_transaction_on_its_own_session_and_commits() {
+    fn a_write_runs_in_a_read_write_transaction_on_a_multiplexed_session_and_commits() {
         let mock = Mock::start();
         writable(&mock);
         let result = run(&emulated(&mock), "UPDATE t SET a = 'x' WHERE k = 'y';").expect("written");
@@ -2924,7 +3180,12 @@ mod offline {
         let sent = mock.sent(":executeStreamingSql").pop().expect("sent");
         assert_eq!(
             sent.target,
-            format!("{DATABASE}/sessions/writes:executeStreamingSql")
+            format!("{DATABASE}/sessions/multiplexed:executeStreamingSql")
+        );
+        assert!(
+            mock.sent("/sessions")
+                .iter()
+                .all(|sent| sent.body == json!({"session": {"multiplexed": true}}))
         );
         // The separator off, the statement otherwise as typed.
         assert_eq!(sent.body["sql"], "UPDATE t SET a = 'x' WHERE k = 'y'");
@@ -2935,7 +3196,96 @@ mod offline {
         assert_eq!(sent.body["seqno"], "1");
         assert_eq!(
             mock.sent(":commit")[0].body,
+            json!({"transactionId": "dHg=", "precommitToken": {"precommitToken": "cDI=", "seqNum": 2}})
+        );
+    }
+
+    #[test]
+    fn a_commit_answered_with_a_newer_token_is_made_again_with_it() {
+        let mock = Mock::start();
+        writable(&mock);
+        let newer = json!({"precommitToken": "cDM=", "seqNum": 3});
+        mock.on(
+            "POST",
+            ":commit",
+            "",
+            [
+                Response::json(200, json!({"precommitToken": newer})),
+                Response::json(200, json!({"commitTimestamp": "t"})),
+            ],
+        );
+        run(&emulated(&mock), "UPDATE t SET a = 'x' WHERE k = 'y'").expect("written");
+        let commits = mock.sent(":commit");
+        assert_eq!(commits.len(), 2);
+        assert_eq!(commits[1].body["precommitToken"], newer);
+        assert!(mock.sent(":rollback").is_empty());
+    }
+
+    #[test]
+    fn a_whole_float_shows_as_the_integer_rest_sends() {
+        let shown = |value: Value| render(value, &json!({"code": "FLOAT64"}));
+        assert_eq!(shown(json!(3.0)), Some("3".into()));
+        assert_eq!(shown(json!(-2.0)), Some("-2".into()));
+        assert_eq!(shown(json!(2.5)), Some("2.5".into()));
+        assert_eq!(shown(json!(1e300)), Some("1e+300".into()));
+        assert_eq!(
+            nested(&json!([3.0, 0.5]), &json!({"code": "ARRAY"})),
+            "[3, 0.5]"
+        );
+    }
+
+    #[test]
+    fn of_two_precommit_tokens_the_later_is_kept() {
+        let (one, two) = (json!({"seqNum": 1}), json!({"seqNum": 2}));
+        assert_eq!(latest(None, Some(&one)), Some(one.clone()));
+        assert_eq!(latest(Some(two.clone()), Some(&one)), Some(two.clone()));
+        assert_eq!(latest(Some(one.clone()), Some(&two)), Some(two.clone()));
+        assert_eq!(latest(Some(two.clone()), None), Some(two));
+    }
+
+    #[test]
+    fn a_write_stream_cut_off_after_its_transaction_began_is_rolled_back() {
+        let mock = Mock::start();
+        writable(&mock);
+        let header = json!({"metadata": {
+            "rowType": {"fields": [{"name": "k", "type": {"code": "INT64"}}]},
+            "transaction": {"id": "dHg="},
+        }});
+        mock.on(
+            "POST",
+            ":executeStreamingSql",
+            "UPDATE",
+            [Response::text(
+                200,
+                &format!("[{header},\n{{\"values\": [\"1\"]}}"),
+            )],
+        );
+        let error = run(
+            &emulated(&mock),
+            "UPDATE t SET a = 1 WHERE k = 1 THEN RETURN k",
+        )
+        .expect_err("cut off");
+        assert!(error.message.contains("cut off"), "{}", error.message);
+        assert_eq!(
+            mock.sent(":rollback")[0].body,
             json!({"transactionId": "dHg="})
+        );
+        assert!(mock.sent(":commit").is_empty());
+    }
+
+    #[test]
+    fn a_statement_selected_alone_goes_with_its_comments() {
+        let mock = Mock::start();
+        writable(&mock);
+        run(
+            &emulated(&mock),
+            "/* ticket 42 */ UPDATE t SET a = 1 WHERE k = 1;",
+        )
+        .expect("written");
+        let sent = mock.sent(":executeStreamingSql").pop().expect("sent");
+        assert_eq!(
+            sent.body["sql"],
+            "/* ticket 42 */ UPDATE t SET a = 1 WHERE k = 1"
         );
     }
 
@@ -3015,6 +3365,29 @@ mod offline {
             1,
             "only the first batch committed"
         );
+
+        mock.on(
+            "POST",
+            ":executeBatchDml",
+            "",
+            [Response::json(
+                200,
+                json!({"resultSets": [
+                {"metadata": {"transaction": {"id": "bXV0ZQ=="}}, "stats": {"rowCountExact": "1"}},
+            ], "status": {"code": 6}}),
+            )],
+        );
+        let error = run(&emulated(&mock), edits).expect_err("refused without a message");
+        assert!(
+            error.message.starts_with("Statement 2 of 2 failed"),
+            "{}",
+            error.message
+        );
+        assert_eq!(
+            mock.sent(":rollback")[1].body,
+            json!({"transactionId": "bXV0ZQ=="})
+        );
+        assert_eq!(mock.sent(":commit").len(), 1, "a silent failure committed");
     }
 
     #[test]
@@ -3186,7 +3559,7 @@ mod offline {
         );
     }
 
-    fn described(mock: &Mock, table: &str, key: &str, columns: &[(&str, &str)]) {
+    fn described(mock: &Mock, table: &str, key: &str, generated: &str, columns: &[(&str, &str)]) {
         reads(
             mock,
             Framing::Array,
@@ -3198,7 +3571,12 @@ mod offline {
         );
         let mut values = Vec::new();
         for (name, kind) in columns {
-            values.extend([json!(name), json!(kind), json!("NEVER")]);
+            let made = if *name == generated {
+                "ALWAYS"
+            } else {
+                "NEVER"
+            };
+            values.extend([json!(name), json!(kind), json!(made)]);
         }
         reads(
             mock,
@@ -3243,7 +3621,7 @@ mod offline {
             ("rank", "INT64"),
             ("tag", "BYTES(16)"),
         ];
-        described(&mock, "labels", "name", &columns);
+        described(&mock, "labels", "name", "", &columns);
         let labels = result();
         let target = labels.edit.expect("keyed by a string");
         assert_eq!(
@@ -3257,11 +3635,23 @@ mod offline {
             [Some("name".into()), Some("rank".into()), None]
         );
 
-        described(&mock, "labels", "rank", &columns);
+        described(&mock, "labels", "rank", "", &columns);
         let numbered = result().edit.expect("keyed by a number");
         assert_eq!(numbered.keys, [1]);
 
-        described(&mock, "labels", "tag", &columns);
+        described(&mock, "labels", "rank", "rank", &columns);
+        let computed = result();
+        assert!(computed.edit.is_none());
+        assert!(
+            computed
+                .read_only_reason
+                .as_deref()
+                .is_some_and(|why| why.contains("rank, is generated")),
+            "{:?}",
+            computed.read_only_reason
+        );
+
+        described(&mock, "labels", "tag", "", &columns);
         let tagged = result();
         assert!(tagged.edit.is_none());
         assert!(

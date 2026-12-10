@@ -183,6 +183,16 @@ ureq = { version = "=3.4.2", default-features = false, features = [
     "gzip",
     "json",
 ] }
+# Spanner over gRPC, for a server that serves no REST (Spanner Omni). `h2`,
+# `http` and `bytes` were already linked, through `hyper`, and are pinned to
+# the locked versions; `prost-reflect` maps the JSON the REST path already
+# builds to and from protobuf by Spanner's own descriptors, so there is no
+# generated code and no `protoc` at build time (dev/spanner/descriptors.sh).
+h2 = { version = "=0.4.16", default-features = false }
+http = "=1.5.0"
+bytes = "=1.12.1"
+prost = { version = "=0.14.6", default-features = false, features = ["std"] }
+prost-reflect = { version = "=0.16.5", default-features = false, features = ["serde"] }
 # Key-pair authentication: an RS256 signature and a SHA-256 fingerprint per
 # request. Both crates were already linked, `ring` as the TLS provider. Pinned
 # to the locked versions so naming them adds nothing to the build.

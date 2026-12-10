@@ -50,7 +50,7 @@ source: src/sql_snapshots.rs
 [clickhouse] user => |default|
 [clickhouse] path => |/path/to/app.sqlite|
 [spanner] name => |Named after the database|
-[spanner] host => |Emulator only|
+[spanner] host => |Emulator, or grpc:// for Omni|
 [spanner] port => ||
 [spanner] database => |Required|
 [spanner] user => |Required|

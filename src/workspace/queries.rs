@@ -451,7 +451,11 @@ impl Workspace {
         };
         if !selection.is_empty() {
             let engine = self.engine();
-            let statements = sql::queued_statements(engine, &text, Some(selection.clone()));
+            let statements = sql::joined_writes(
+                engine,
+                &text,
+                sql::queued_statements(engine, &text, Some(selection.clone())),
+            );
             // SQL Server's unit is the batch, so `SELECT 1; SELECT 2` is one
             // submission whose sets arrive in turn. Plain reads go out a
             // statement apiece at once instead, as they do on every other

@@ -483,7 +483,8 @@ pub fn is_cancel(target: Target, error: &DbError) -> bool {
         Engine::MongoDb => message == "Cancelled.",
         Engine::Redis => message == redis::CANCELLED,
         Engine::ClickHouse => message == clickhouse::CANCELLED,
-        Engine::Spanner => message == spanner::CANCELLED,
+        // Followed by what became of a schema change's long-running operation.
+        Engine::Spanner => message.starts_with(spanner::CANCELLED),
         // Nothing built in reaches it.
         Engine::Generic => false,
     }
@@ -866,6 +867,20 @@ mod tests {
             &error("canceling statement due to user request")
         ));
         assert!(cancel_cost(target, &cancelled, true, "SELECT 1").is_some());
+    }
+
+    #[test]
+    fn a_cancelled_schema_change_is_a_cancel_that_keeps_its_outcome() {
+        let target = Target::built_in(Engine::Spanner);
+        let error = DbError {
+            message: format!(
+                "{} Asked Spanner to stop the schema change.",
+                spanner::CANCELLED
+            ),
+            position: None,
+        };
+        assert!(is_cancel(target, &error));
+        assert!(cancel_cost(target, &error, false, "CREATE INDEX i ON t (a)").is_some());
     }
 
     #[test]

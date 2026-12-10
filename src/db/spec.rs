@@ -772,11 +772,6 @@ pub enum StatementSplit {
     Semicolon,
     /// T-SQL batches separated by `GO` lines.
     Batches,
-    /// At each `;` sqlparser's tokenizer for the dialect finds outside a
-    /// string or comment: GoogleSQL's `\'`, triple-quoted strings and `#`
-    /// comments, which the grammar reads otherwise, ending a string early or
-    /// taking `#` for an operator. GoogleSQL has no block holding a `;`.
-    Tokens,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1025,6 +1020,10 @@ pub struct Hooks {
     /// NULL), for an engine whose rows are named by every value. `None` from the
     /// hook means the value cannot be matched, so the row is not written.
     pub match_value: Option<MatchValue>,
+    /// Whether a statement is a write the driver runs in one transaction with
+    /// the writes beside it in a submission, so a selection of them goes out
+    /// as one: for an engine with no statement that opens a transaction.
+    pub batched_write: Option<fn(statement: &str) -> bool>,
 }
 
 /// A hook spelling one column's term in a row's predicate: the column, its value
@@ -1036,6 +1035,7 @@ impl Hooks {
         quote_value: None,
         fetched_literal: None,
         match_value: None,
+        batched_write: None,
     };
 }
 
@@ -1564,7 +1564,7 @@ pub(crate) const SPANNER: EngineSpec = EngineSpec {
     numeric_types: &["int64", "float32", "float64"],
     type_wrappers: &[],
     hints: Hints {
-        host: "Emulator only",
+        host: "Emulator, or grpc:// for Omni",
         database: "Required",
         ..Hints::DEFAULT
     },
@@ -1599,7 +1599,6 @@ pub(crate) const SPANNER: EngineSpec = EngineSpec {
         stateless_requests: true,
         // No Explain: a plan is a mode of the request rather than a
         // statement, and its shape is one `explain.rs` does not read.
-        statement_split: StatementSplit::Tokens,
         bare_literals: true,
         // GoogleSQL quotes names with backticks, and `"…"` is a string.
         double_quoted_strings: true,
@@ -1622,6 +1621,8 @@ pub(crate) const SPANNER: EngineSpec = EngineSpec {
             "EXCEPT",
             "TABLESAMPLE",
         ],
+        // GoogleSQL binds parameters by name, so a `?` template is unusable.
+        params: Params::AtP,
         ..SqlSpec::ANSI
     },
     abilities: Abilities {
@@ -1638,6 +1639,7 @@ pub(crate) const SPANNER: EngineSpec = EngineSpec {
     },
     hooks: Hooks {
         quote_value: Some(spanner::typed_literal),
+        batched_write: Some(spanner::is_write),
         ..Hooks::NONE
     },
 };
@@ -1728,8 +1730,7 @@ pub(crate) const SQL_SERVER: EngineSpec = EngineSpec {
     },
     hooks: Hooks {
         quote_value: Some(mssql::typed_literal),
-        fetched_literal: None,
-        match_value: None,
+        ..Hooks::NONE
     },
 };
 

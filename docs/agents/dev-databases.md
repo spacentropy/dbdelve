@@ -6,7 +6,8 @@ database URLs listed in `AGENTS.md`.
 
 The ports can be moved with `DBDELVE_POSTGRES_PORT`, `DBDELVE_MYSQL_PORT`,
 `DBDELVE_MARIADB_PORT`, `DBDELVE_MSSQL_PORT`, `DBDELVE_REDIS_PORT`, `DBDELVE_MONGO_PORT`,
-`DBDELVE_CLICKHOUSE_PORT`, `DBDELVE_SPANNER_PORT` and `DBDELVE_HTTP_PROXY_PORT`. The SQL Server image is
+`DBDELVE_CLICKHOUSE_PORT`, `DBDELVE_SPANNER_PORT`, `DBDELVE_SPANNER_OMNI_PORT` and
+`DBDELVE_HTTP_PROXY_PORT`. The SQL Server image is
 `linux/amd64` only, so on Apple silicon it runs under emulation and takes a
 while to come up.
 
@@ -35,9 +36,11 @@ a curl container, waits for it on every start, creates project
 `dbdelve-dev`, instance `dev` and database `dbdelve_dev` (`singers`, the
 interleaved `albums` with a foreign key, a default and a unique index storing
 a column, the `singer_names` view, the string-keyed `labels` and
-`conformance`) and writes the marker its healthcheck reads. Rows go in as
-mutations committed in a single-use transaction, which needs no transaction
-id carried between calls. The live tests read `dbdelve_SPANNER_EMULATOR` (the
+`conformance`) and writes the marker its healthcheck reads. Rows go in on
+every start, as `insertOrUpdate` mutations committed in a single-use
+transaction, which needs no transaction id carried between calls: a seed cut
+off before its commit is finished by the next start, never marked healthy
+empty. The live tests read `dbdelve_SPANNER_EMULATOR` (the
 REST address) and run with `cargo test spanner -- --include-ignored`. Three
 things about this emulator shape those tests: it builds a result whole before
 streaming a row, so an "endless" read is 16 000 rows and a larger one is
@@ -48,6 +51,25 @@ message`), so error text and positions are tested against the mock
 (`spanner/mock.rs`), which serves the service's framing and error body from
 Google's REST reference. It reads no pipe syntax (1.5.55 and 1.5.59 both
 refuse it), and takes one read-write transaction at a time in all.
+
+Spanner Omni (`spanner-omni:2026.r5`, a single server) is the Spanner the gRPC
+transport is tested against: it serves no REST. Its gRPC is published on
+59015, and it is told to listen beyond the container's loopback, which is its
+default. Its image has toybox's shell, which takes neither `set -e` nor `if
+!`, so `spanner-omni-seed` (the same image, running its `spanner` CLI) says
+what each failing step means. The seed makes `dbdelve_dev` in Omni's one
+project and instance, both `default`, from `dev/spanner-omni/schema.sql` and
+upserts `rows.sql` on every start: the emulator's seed spelled as SQL, which
+has to be kept in step with it. A fresh container is seeded in seconds. Omni
+keeps what a test wrote, unlike the emulator, so after a live run that failed
+part way `docker compose rm -sf spanner-omni spanner-omni-seed && docker
+compose up -d --wait` starts again clean; it is also how its free license,
+which stops writes 90 days after the deployment was made, is renewed. The live
+tests run against it with `dbdelve_SPANNER_EMULATOR=grpc://127.0.0.1:59015`
+and `dbdelve_SPANNER_PROJECT` and `dbdelve_SPANNER_INSTANCE` both `default`,
+as CI's `spanner omni` step does. Unlike the emulator it reads pipe syntax,
+sends a statement's error with its `[at line:column]`, and takes only
+multiplexed sessions.
 
 Snowflake has no container. Its unit tests need nothing, and neither do its
 mock tests: `snowflake/mock.rs` is a loopback HTTP server replaying responses

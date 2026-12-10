@@ -87,8 +87,11 @@ bound between ticks, then TLS) in `src/db/clickhouse/http.rs`, and `memchr`
 for finding a late exception's marker across reads.
 
 Spanner is REST over the same `ureq`, through `clickhouse::http`'s watched
-agent, signing with `ring` and Snowflake's JWT code: no gRPC, no new
-dependency. `sqlparser`'s `BigQueryDialect` reads GoogleSQL for the
+agent, signing with `ring` and Snowflake's JWT code. Its gRPC, for Spanner
+Omni, which serves no REST, is `h2` (with `http` and `bytes`, all three
+already linked through `hyper`) and `prost-reflect`, which converts the JSON
+the REST path builds by descriptors compiled once from googleapis: no
+generated code, no `tonic`, no `protoc` in the build. `sqlparser`'s `BigQueryDialect` reads GoogleSQL for the
 classifier, the statement split and the first-keyword routing.
 
 **Do not put tokio on GPUI's executor.** GPUI's executor is `async-task` with no
@@ -114,7 +117,9 @@ on a thread of its own. The runtime lives behind the connection mutex and
 nothing that leaves `src/db/mssql.rs` or `src/db/postgres.rs` is a future.
 MongoDB's driver brings its own: `mongo.rs` builds a one-worker multi-thread
 runtime per connection, the driver's tasks run on that worker, and DBDelve
-blocks on it the same way.
+blocks on it the same way. Spanner's gRPC does the same, the `h2`
+connection's task on the worker and each call blocked on in ticks
+(`spanner/grpc.rs`).
 
 `tokio-rustls` in the tree is not a breach of that rule, and the rule is why:
 the TLS handshake is a future belonging to the connection, so it runs inside the

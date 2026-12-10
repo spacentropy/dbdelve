@@ -100,7 +100,7 @@ pub(crate) struct ConnectionForm {
     pub(crate) warehouse: Entity<InputState>,
     pub(crate) role: Entity<InputState>,
     /// What an instance has besides `database`, `private_key` (its key file)
-    /// and `host` (its emulator), which it shares.
+    /// and `host` (its endpoint), which it shares.
     pub(crate) cloud_project: Entity<InputState>,
     pub(crate) instance: Entity<InputState>,
     /// Driver options passed through as typed, where `Engine::takes_options`.
@@ -1184,7 +1184,7 @@ impl ConnectionForm {
         // Absolute, because a relative one resolves against wherever the app
         // was launched from -- `/` for one opened from Finder -- and `~` is the
         // shell's to expand, not the file system's.
-        if !private_key.starts_with('/') {
+        if !std::path::Path::new(&private_key).is_absolute() {
             return Err("Private key must be an absolute path to the key file.".into());
         }
 
@@ -1225,7 +1225,7 @@ impl ConnectionForm {
         let private_key = read(&self.private_key);
         // Absolute for Snowflake's reason: a relative path resolves against
         // wherever the app was launched from.
-        if !private_key.is_empty() && !private_key.starts_with('/') {
+        if !private_key.is_empty() && !std::path::Path::new(&private_key).is_absolute() {
             return Err("Key file must be an absolute path to the key file.".into());
         }
         Ok(SpannerConfig {

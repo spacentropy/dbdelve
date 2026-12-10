@@ -1291,6 +1291,18 @@ Decided, and not to be re-litigated:
   service directly or not at all. GoogleSQL databases only: the connect reads
   `INFORMATION_SCHEMA.DATABASE_OPTIONS`, which both dialects answer, and
   refuses a PostgreSQL-dialect one by name.
+- **An Endpoint of `grpc://host:port` is spoken to over gRPC instead**
+  (`spanner/grpc.rs`), for Spanner Omni, which serves no REST: plaintext
+  HTTP/2 over `h2`, signed by nothing, on a one-worker tokio runtime per
+  connection as MongoDB's is. The JSON stays: each REST call is mapped by its
+  method and path to the RPC that carries it (`grpc::CALLS`), and its body
+  converted to and from protobuf by Spanner's own descriptors through
+  `prost-reflect`, proto3's JSON mapping being the REST API's. The
+  descriptors are compiled from googleapis by `dev/spanner/descriptors.sh`
+  into `spanner/googleapis.binpb`, so the build needs no `protoc`. A whole
+  `FLOAT64` is made the integer REST's text parses as, so `3` shows as `3`
+  on both. A `grpc-status` is read as REST's error body is. Omni's TLS and
+  password sign-in are not spoken.
 - **Spanner signs in three ways, said by which field is filled**: the emulator
   takes nothing, a service account key file signs its own RS256 token
   (`aud` the service, `kid` the key's id, an hour's life, Snowflake's
@@ -1304,24 +1316,32 @@ Decided, and not to be re-litigated:
   read-write transaction committed at once (several as one `executeBatchDml`,
   applied whole or rolled back), DDL to `UpdateDatabaseDdl` as an operation
   polled until done, anything else to a single-use read-only transaction. This
-  is transport, not a gate. A submission is cut into statements by the
-  dialect's tokenizer and each sent without its `;`, which the DDL endpoint
-  refuses; a submission mixing the three is refused. `ABORTED` runs a write
-  again whole, up to five times. Reads share one multiplexed session; writes
-  hold a regular one for their whole length, since a session takes one
-  transaction at a time (and the emulator one in all). A session the server
-  forgot is made again once, the request never having run.
+  is transport, not a gate. A submission is cut into statements and each
+  sent without its `;`, which the DDL endpoint
+  refuses; a submission mixing the three is refused, which a run of a
+  selection never sends, since it joins only adjacent writes
+  (`sql::joined_writes`). `ABORTED` runs a write
+  again whole, up to five times. Reads share one multiplexed session, and
+  writes have another, held for their whole length so a connection's writes
+  go one at a time (the emulator takes one in all). Multiplexed for writes
+  too because Omni has no other kind: a read-write transaction on one commits
+  with the latest precommit token its results carried, and a commit answered
+  with a newer token instead of a timestamp is made again with that one. A
+  session the server forgot is made again once, the request never having
+  run.
 - **Spanner's Read-only is the read-only transaction**
   (`ReadOnlySession::PerRequest`): with the hold on, every statement is sent
   as a read, which takes no DML, and DDL is refused before anything is sent.
   So a statement `sqlparser` cannot read runs once in any mode.
 - **A Spanner read is stopped by closing its response**, at the row limit
   where `Fetch::reads_only` says so, or by Cancel, which aborts the watched
-  read (`clickhouse::http::Watch`); a write is rolled back if Cancel lands
+  read (`clickhouse::http::Watch`), which gRPC checks on the same tick
+  between its awaits, dropping the stream; a write is rolled back if Cancel lands
   before its commit, and the commit itself is not watched; a schema change is
   asked to `:cancel`, and what it applied stays (`db::cancel_cost`). The
-  statement timeout is the client's idle bound on the response
-  (`Bounds::user`), since a write cut off before its commit commits nothing.
+  statement timeout is the client's idle bound on the response, with no
+  slack, as the server is sent no timeout of its own (`Bounds::exact`); a
+  write cut off before its commit commits nothing.
 - **A Spanner stream is read object by object in either framing**: the
   service's JSON array of `PartialResultSet`s and the emulator's one
   `{"result": …}` a line. A chunked value is merged by the reference's rules.
@@ -1336,7 +1356,8 @@ Decided, and not to be re-litigated:
   `spanner::typed_literal` writes an `INT64`, `NUMERIC`, `FLOAT` or `BOOL`
   value bare, and `SqlSpec::bare_literals` has the write gate admit a bare
   number or `TRUE`/`FALSE` wherever it admits a quoted literal, on Spanner
-  alone. `edit_target` refuses a row whose key is `BYTES` and says why, and
+  alone. `edit_target` refuses a row whose key is `BYTES` or generated and
+  says why, since the grid names a row only through columns it can set, and
   marks `JSON`, `ARRAY`, `BYTES` and generated columns unwritable. A quote is written `\x27`
   and a backtick in a name `\x60`: GoogleSQL has no doubled quote, and its own
   `\'` is where the gates' grammar ends a string. The table a result came from
@@ -1349,11 +1370,7 @@ Decided, and not to be re-litigated:
   relation's statements out of the database's own DDL. Routines, sequences,
   change streams and interleaving are not listed, references are not read,
   and Explain is not offered.
-- **A Spanner buffer is cut by `sqlparser`'s tokenizer**
-  (`StatementSplit::Tokens`), which reads GoogleSQL's `\'`, triple-quoted
-  strings and `#` comments where the grammar would end a string early or read
-  `#` as an operator; it falls back to the grammar when the tokenizer cannot
-  read a half-typed buffer. Format Query lays a pipe query out one operator a
+- **Spanner's Format Query** lays a pipe query out one operator a
   line, `|>` leading each, under the same check that the result reads as the
   same SQL, which refuses a hint, a raw or a triple-quoted string. Completion
   offers the spec's `pipe_operators`, Spanner's own list, after a `|>`.

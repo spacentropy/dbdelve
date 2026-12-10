@@ -84,11 +84,20 @@ pub struct Bounds(Option<Duration>, Option<Duration>);
 
 impl Bounds {
     /// A user's statements: the profile's timeout plus slack, or none when it
-    /// has none, and Cancel is the remedy.
+    /// has none, and Cancel is the remedy. The slack lets the server's own
+    /// timeout, sent with the statement, answer first.
     pub fn user(statement_timeout: u32) -> Self {
         Self(
-            (statement_timeout > 0)
-                .then(|| Duration::from_secs(u64::from(statement_timeout)) + SLACK),
+            Self::exact(statement_timeout).0.map(|limit| limit + SLACK),
+            None,
+        )
+    }
+
+    /// A user's statements where the client's bound is the only timeout: the
+    /// profile's, or none when it has none.
+    pub fn exact(statement_timeout: u32) -> Self {
+        Self(
+            (statement_timeout > 0).then(|| Duration::from_secs(u64::from(statement_timeout))),
             None,
         )
     }
@@ -268,6 +277,30 @@ impl Watch {
         self.sent.load(Ordering::SeqCst)
     }
 
+    /// The watch on this thread, for [`Watched`] and for a transport that
+    /// waits on its own: Spanner's gRPC.
+    pub fn current() -> Option<Self> {
+        WATCHING.with(|slot| slot.borrow().clone())
+    }
+
+    /// How long a wait may take before the next look, a tick at most and
+    /// less where the idle bound is nearer; or, once it was aborted or has
+    /// sat idle since `idle_since` past its bound, why it stopped, recorded.
+    pub fn check(&self, idle_since: Instant) -> Result<Duration, Stop> {
+        if self.abort.load(Ordering::SeqCst) {
+            self.stop(Stop::Aborted);
+            return Err(Stop::Aborted);
+        }
+        let idle_left = self
+            .idle
+            .map(|idle| idle.saturating_sub(idle_since.elapsed()));
+        if idle_left == Some(Duration::ZERO) {
+            self.stop(Stop::Idle);
+            return Err(Stop::Idle);
+        }
+        Ok(idle_left.map_or(TICK, |left| left.min(TICK)))
+    }
+
     /// What ended a read, if one was ended.
     pub fn stopped(&self) -> Option<Stop> {
         *self
@@ -372,26 +405,21 @@ impl Watched {
         called: Instant,
         timeout: NextTimeout,
     ) -> Result<Duration, Error> {
-        if let Some(watch) = watch
-            && watch.abort.load(Ordering::SeqCst)
-        {
-            self.ended = true;
-            watch.stop(Stop::Aborted);
-            return Err(Error::Io(io::Error::new(
-                io::ErrorKind::ConnectionAborted,
-                "The request was ended from another thread.",
-            )));
-        }
-        let idle_left = watch
-            .and_then(|watch| watch.idle)
-            .map(|idle| idle.saturating_sub(idle_since.elapsed()));
-        if let Some(watch) = watch
-            && idle_left == Some(Duration::ZERO)
-        {
-            self.ended = true;
-            watch.stop(Stop::Idle);
-            return Err(Error::Timeout(timeout.reason));
-        }
+        let wait = match watch.map(|watch| watch.check(idle_since)) {
+            Some(Err(Stop::Aborted)) => {
+                self.ended = true;
+                return Err(Error::Io(io::Error::new(
+                    io::ErrorKind::ConnectionAborted,
+                    "The request was ended from another thread.",
+                )));
+            }
+            Some(Err(Stop::Idle)) => {
+                self.ended = true;
+                return Err(Error::Timeout(timeout.reason));
+            }
+            Some(Ok(wait)) => wait,
+            None => TICK,
+        };
         let budget_left = match timeout.after.is_not_happening() {
             true => None,
             false => Some(timeout.after.saturating_sub(called.elapsed())),
@@ -399,11 +427,7 @@ impl Watched {
         if budget_left == Some(Duration::ZERO) {
             return Err(Error::Timeout(timeout.reason));
         }
-        Ok([Some(TICK), idle_left, budget_left]
-            .into_iter()
-            .flatten()
-            .min()
-            .unwrap_or(TICK))
+        Ok(budget_left.map_or(wait, |budget| budget.min(wait)))
     }
 }
 
@@ -421,7 +445,7 @@ impl Transport for Watched {
     }
 
     fn transmit_output(&mut self, amount: usize, timeout: NextTimeout) -> Result<(), Error> {
-        let watch = WATCHING.with(|slot| slot.borrow().clone());
+        let watch = Watch::current();
         // A write on the connect's budget is the TLS handshake; any other is
         // the request, which the server may act on once it is whole.
         if let Some(watch) = &watch
@@ -458,7 +482,7 @@ impl Transport for Watched {
     }
 
     fn await_input(&mut self, timeout: NextTimeout) -> Result<bool, Error> {
-        let watch = WATCHING.with(|slot| slot.borrow().clone());
+        let watch = Watch::current();
         let called = Instant::now();
         loop {
             let wait = self.step(watch.as_ref(), called, called, timeout)?;
@@ -681,6 +705,8 @@ EHziqoisXzppWwn2vAWvoTkc
             Bounds::user(10).limit(),
             Some(Duration::from_secs(10) + SLACK)
         );
+        assert_eq!(Bounds::exact(0).limit(), None);
+        assert_eq!(Bounds::exact(10).limit(), Some(Duration::from_secs(10)));
         assert_eq!(Bounds::internal().limit(), Some(Duration::from_secs(120)));
     }
 

@@ -188,6 +188,14 @@ jobs:
         run: >-
           cargo nextest run --run-ignored all --test-threads 4
           -E 'test(live_conformance) - test(turso::tests::live_) - test(external::)'
+      # The Spanner live tests again, over gRPC against Spanner Omni, whose
+      # project and instance are both `default`.
+      - name: spanner omni
+        env:
+          dbdelve_SPANNER_EMULATOR: grpc://127.0.0.1:59015
+          dbdelve_SPANNER_PROJECT: default
+          dbdelve_SPANNER_INSTANCE: default
+        run: cargo nextest run --run-ignored only -E 'test(spanner::live::)'
       # Postgres through psqlODBC and the ODBC bridge, which the test builds
       # itself. The driver is named by path: the package registers it in
       # /etc/odbcinst.ini, but the path is what a bridge with its own unixODBC
