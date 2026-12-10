@@ -11,6 +11,7 @@ use crate::db::{
     DbError, EditTarget, Engine, ExplainMode, Plugin, QueryResult, RelationKind, Row, SshTunnel,
     Stopped, odbc_string,
 };
+pub(crate) use secrets::Pending;
 use secrets::{Secret, SystemKeychain};
 
 pub(crate) mod secrets;
@@ -57,6 +58,12 @@ pub struct StoredProfile {
     pub sslmode: Option<String>,
     #[serde(default)]
     pub root_certificate: Option<String>,
+    /// Paths, as `root_certificate` is: the key itself never leaves its file.
+    /// Absent for every engine without a client certificate.
+    #[serde(default)]
+    pub client_certificate: Option<String>,
+    #[serde(default)]
+    pub client_key: Option<String>,
     /// The engine's slug in memory; SSM adds a non-string guard on disk.
     /// Absent predates a second engine and still means Postgres.
     #[serde(default, getter = "StoredProfile::persisted_engine")]
@@ -854,6 +861,10 @@ pub struct StoredSettings {
     /// at all. Absent reads as on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sidebar_show_sizes: Option<bool>,
+    /// Whether the connections tree's rows show how many items they hold.
+    /// Absent reads as on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sidebar_show_counts: Option<bool>,
     /// Whether the results grid's headers show each column's type. Absent
     /// reads as on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1511,11 +1522,16 @@ pub fn profile_id(name: &str, existing: &[String]) -> String {
 /// prompt, a locked keychain and a secret that is not text are failures: a
 /// blank password is valid, so none of them can be inferred from the connect
 /// attempt that would follow.
+///
+/// Waits for every change to the keychain asked for before it, and for a
+/// prompt: never call it on the UI thread.
 pub fn password(profile_id: &str) -> Result<Option<String>, String> {
     secret(Secret::Password, profile_id)
 }
 
-pub fn set_password(profile_id: &str, password: &str) -> Result<(), String> {
+/// Queued behind every keychain read and change asked for before it,
+/// returning at once.
+pub fn set_password(profile_id: &str, password: &str) -> Pending<()> {
     set_secret(Secret::Password, profile_id, password)
 }
 
@@ -1525,7 +1541,7 @@ pub fn ssh_passphrase(profile_id: &str) -> Result<Option<String>, String> {
     secret(Secret::SshPassphrase, profile_id)
 }
 
-pub fn set_ssh_passphrase(profile_id: &str, passphrase: &str) -> Result<(), String> {
+pub fn set_ssh_passphrase(profile_id: &str, passphrase: &str) -> Pending<()> {
     set_secret(Secret::SshPassphrase, profile_id, passphrase)
 }
 
@@ -1535,41 +1551,72 @@ pub fn proxy_password(profile_id: &str) -> Result<Option<String>, String> {
     secret(Secret::ProxyPassword, profile_id)
 }
 
-pub fn set_proxy_password(profile_id: &str, password: &str) -> Result<(), String> {
+pub fn set_proxy_password(profile_id: &str, password: &str) -> Pending<()> {
     set_secret(Secret::ProxyPassword, profile_id, password)
 }
 
 /// A profile that no longer has a proxy login keeps no proxy password: on the
 /// macOS vault one left behind holds the vault at a version older builds
-/// cannot read.
-pub fn delete_proxy_password(profile_id: &str) -> Result<(), String> {
-    let variant = variant_name()?;
-    let failed = |error: String| format!("Could not delete the proxy password: {error}");
-    if secrets::ONE_ITEM {
-        return secrets::VAULTS
-            .delete(&SystemKeychain, &variant, Secret::ProxyPassword, profile_id)
-            .map_err(failed);
-    }
-    match keychain_entry(Secret::ProxyPassword, &variant, profile_id)?.delete_credential() {
-        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-        Err(error) => Err(failed(error.to_string())),
-    }
+/// cannot read. Queued as [`set_password`] is.
+pub fn delete_proxy_password(profile_id: &str) -> Pending<()> {
+    let profile_id = profile_id.to_string();
+    queued(move || {
+        let variant = variant_name()?;
+        let failed = |error: String| format!("Could not delete the proxy password: {error}");
+        if secrets::ONE_ITEM {
+            return secrets::VAULTS
+                .delete(
+                    &SystemKeychain,
+                    &variant,
+                    Secret::ProxyPassword,
+                    &profile_id,
+                )
+                .map_err(failed);
+        }
+        match keychain_entry(Secret::ProxyPassword, &variant, &profile_id)?.delete_credential() {
+            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+            Err(error) => Err(failed(error.to_string())),
+        }
+    })
 }
 
-/// Every one of a profile's secrets.
+/// Every one of a profile's secrets, queued as [`set_password`] is.
 pub fn delete_secrets(profile_id: &str) {
-    let Ok(variant) = variant_name() else {
-        return;
-    };
-    if secrets::ONE_ITEM {
-        secrets::VAULTS.forget(&SystemKeychain, &variant, profile_id);
-        return;
-    }
-    for kind in Secret::ALL {
-        if let Ok(entry) = keychain_entry(kind, &variant, profile_id) {
-            let _ = entry.delete_credential();
+    let profile_id = profile_id.to_string();
+    drop(queued(move || {
+        let variant = variant_name()?;
+        if secrets::ONE_ITEM {
+            secrets::VAULTS.forget(&SystemKeychain, &variant, &profile_id);
+            return Ok(());
         }
-    }
+        for kind in Secret::ALL {
+            if let Ok(entry) = keychain_entry(kind, &variant, &profile_id) {
+                let _ = entry.delete_credential();
+            }
+        }
+        Ok(())
+    }));
+}
+
+/// Resolves once every keychain change asked for before it has run.
+pub fn keychain_settled() -> Pending<()> {
+    queued(|| Ok(()))
+}
+
+/// `job` on the keychain worker, behind every read and change before it.
+pub(crate) fn queued<T: Send + 'static>(
+    job: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Pending<T> {
+    let pending = secrets::WORKER.queue(job);
+    // A job finds its lock file under HOME, which a test sets to its own only
+    // until it returns, so a test waits for the job, behind it in the queue.
+    // That also has the reply there before GPUI's test scheduler polls for
+    // it, as a wake from the worker's thread would fail the test. The cost:
+    // no test sees a change still running once its caller goes on, which
+    // only the worker's own tests in `secrets` show.
+    #[cfg(test)]
+    let _ = secrets::WORKER.queue(|| Ok(())).block();
+    pending
 }
 
 /// A service apart from the passwords', so no profile id, however
@@ -1586,6 +1633,11 @@ fn proxy_password_service(variant: &str) -> String {
 }
 
 fn secret(kind: Secret, profile_id: &str) -> Result<Option<String>, String> {
+    let profile_id = profile_id.to_string();
+    secrets::WORKER.wait(move || read_secret(kind, &profile_id))
+}
+
+fn read_secret(kind: Secret, profile_id: &str) -> Result<Option<String>, String> {
     let what = kind.what();
     let variant = variant_name()?;
     if secrets::ONE_ITEM {
@@ -1605,7 +1657,12 @@ fn secret(kind: Secret, profile_id: &str) -> Result<Option<String>, String> {
     }
 }
 
-fn set_secret(kind: Secret, profile_id: &str, secret: &str) -> Result<(), String> {
+fn set_secret(kind: Secret, profile_id: &str, secret: &str) -> Pending<()> {
+    let (profile_id, secret) = (profile_id.to_string(), secret.to_string());
+    queued(move || save_secret(kind, &profile_id, &secret))
+}
+
+fn save_secret(kind: Secret, profile_id: &str, secret: &str) -> Result<(), String> {
     let variant = variant_name()?;
     let saved = if secrets::ONE_ITEM {
         secrets::VAULTS.write(&SystemKeychain, &variant, kind, profile_id, secret)
@@ -3708,6 +3765,8 @@ user = "shayan"
                 user: "dbdelve".into(),
                 sslmode: Some("verify-full".into()),
                 root_certificate: None,
+                client_certificate: None,
+                client_key: None,
                 engine: Some("postgres".into()),
                 speaks: None,
                 connection: None,
@@ -3783,6 +3842,8 @@ user = "shayan"
             user: "dbdelve".into(),
             sslmode: Some("verify-full".into()),
             root_certificate: Some("/etc/ssl/rds.pem".into()),
+            client_certificate: None,
+            client_key: None,
             engine: Some("postgres".into()),
             speaks: None,
             connection: None,
@@ -3946,6 +4007,8 @@ open_objects = []
             user: "dbdelve".into(),
             sslmode: None,
             root_certificate: None,
+            client_certificate: None,
+            client_key: None,
             engine: Some("postgres".into()),
             speaks: None,
             connection: None,
@@ -5082,6 +5145,8 @@ folder = "Hot"
             user: "dbdelve".into(),
             sslmode: None,
             root_certificate: None,
+            client_certificate: None,
+            client_key: None,
             engine: Some("postgres".into()),
             speaks: None,
             connection: None,
@@ -5184,6 +5249,8 @@ folder = "Hot"
             user: String::new(),
             sslmode: None,
             root_certificate: None,
+            client_certificate: None,
+            client_key: None,
             engine: Some("sqlite".into()),
             speaks: None,
             connection: None,
@@ -5272,6 +5339,8 @@ folder = "Hot"
             user: "TIM".into(),
             sslmode: None,
             root_certificate: None,
+            client_certificate: None,
+            client_key: None,
             engine: Some("snowflake".into()),
             speaks: None,
             connection: None,
@@ -5406,6 +5475,8 @@ open_objects = []
             user: String::new(),
             sslmode: None,
             root_certificate: None,
+            client_certificate: None,
+            client_key: None,
             engine: Some("sqlite".into()),
             speaks: None,
             connection: None,
@@ -5537,6 +5608,7 @@ open_objects = []
                 sidebar_density: Some("compact".into()),
                 sidebar_show_host: Some(false),
                 sidebar_show_sizes: Some(false),
+                sidebar_show_counts: Some(false),
                 grid_show_types: Some(false),
                 queries_move_dismissed: Some(true),
                 edit_mode: Some("row".into()),
@@ -5571,6 +5643,8 @@ open_objects = []
                     user: "dbdelve".into(),
                     sslmode: Some("prefer".into()),
                     root_certificate: None,
+                    client_certificate: None,
+                    client_key: None,
                     engine: Some("postgres".into()),
                     speaks: None,
                     connection: None,
@@ -5626,6 +5700,8 @@ open_objects = []
                     user: String::new(),
                     sslmode: None,
                     root_certificate: None,
+                    client_certificate: None,
+                    client_key: None,
                     engine: Some("sqlite".into()),
                     speaks: None,
                     connection: None,
@@ -5789,14 +5865,15 @@ open_objects = []
     #[test]
     fn the_sidebar_display_settings_round_trip_and_an_old_file_reads_the_defaults() {
         let file = "[settings]\nsidebar_density = \"compact\"\nsidebar_show_host = false\n\
-                    sidebar_show_sizes = false\n";
+                    sidebar_show_sizes = false\nsidebar_show_counts = false\n";
         let list = decode_profiles(file, &[]).expect("the file loads");
         let settings = list.settings.as_ref().expect("settings");
         assert_eq!(settings.sidebar_density.as_deref(), Some("compact"));
         assert_eq!(settings.sidebar_show_host, Some(false));
         assert_eq!(settings.sidebar_show_sizes, Some(false));
+        assert_eq!(settings.sidebar_show_counts, Some(false));
         let text = encode_profiles(&list).expect("the file encodes");
-        assert_eq!(text.matches("sidebar_").count(), 3, "{text}");
+        assert_eq!(text.matches("sidebar_").count(), 4, "{text}");
         assert_eq!(decode_profiles(&text, &[]).expect("it loads again"), list);
 
         let old = decode_profiles("[settings]\ncheck_for_updates = false\n", &[])
@@ -5806,9 +5883,10 @@ open_objects = []
             (
                 &settings.sidebar_density,
                 settings.sidebar_show_host,
-                settings.sidebar_show_sizes
+                settings.sidebar_show_sizes,
+                settings.sidebar_show_counts
             ),
-            (&None, None, None)
+            (&None, None, None, None)
         );
         assert!(
             !encode_profiles(&old)
@@ -6530,6 +6608,8 @@ active = true
             user: "dbdelve".into(),
             sslmode: None,
             root_certificate: None,
+            client_certificate: None,
+            client_key: None,
             engine: Some("postgres".into()),
             speaks: None,
             connection: None,
@@ -7173,6 +7253,8 @@ name = \"accounts\"
             user: "dbdelve".into(),
             sslmode: None,
             root_certificate: None,
+            client_certificate: None,
+            client_key: None,
             engine: Some("postgres".into()),
             speaks: None,
             connection: None,
@@ -7317,6 +7399,8 @@ name = \"accounts\"
             user: "dbdelve".into(),
             sslmode: None,
             root_certificate: None,
+            client_certificate: None,
+            client_key: None,
             engine: Some("postgres".into()),
             speaks: None,
             connection: None,

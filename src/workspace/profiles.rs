@@ -291,6 +291,7 @@ impl Workspace {
             sidebar_density: Some(self.settings.density.slug().into()),
             sidebar_show_host: Some(self.settings.show_host),
             sidebar_show_sizes: Some(self.settings.show_sizes),
+            sidebar_show_counts: Some(self.settings.show_counts),
             grid_show_types: Some(self.settings.show_column_types),
             queries_move_dismissed: Some(self.settings.queries_move_dismissed)
                 .filter(|dismissed| *dismissed),
@@ -632,21 +633,12 @@ impl Workspace {
             recent_generation: 0,
             session,
         });
-        if let Some(password) = password
-            && let Err(message) = store::set_password(&id, &password)
-        {
-            self.note(message, cx);
-        }
-        if let Some(passphrase) = passphrase
-            && let Err(message) = store::set_ssh_passphrase(&id, &passphrase)
-        {
-            self.note(message, cx);
-        }
-        if let Some(password) = proxy_password
-            && let Err(message) = store::set_proxy_password(&id, &password)
-        {
-            self.note(message, cx);
-        }
+        let saves = [
+            password.map(|password| store::set_password(&id, &password)),
+            passphrase.map(|passphrase| store::set_ssh_passphrase(&id, &passphrase)),
+            proxy_password.map(|password| store::set_proxy_password(&id, &password)),
+        ];
+        self.note_keychain_failures(&id, saves.into_iter().flatten().collect(), cx);
         self.remember_profiles(cx);
         self.rebuild_connections(cx);
         self.profiles.len() - 1
@@ -758,21 +750,36 @@ impl Workspace {
             | ConnectionConfig::SqlServer(server)
             | ConnectionConfig::ClickHouse(server)
             | ConnectionConfig::Redis(server)
-            | ConnectionConfig::MongoDb(crate::db::MongoConfig { server, .. }) => vec![
-                (&form.name, name.clone()),
-                (&form.host, server.host.clone()),
-                (
-                    &form.port,
-                    server.port.map(|port| port.to_string()).unwrap_or_default(),
-                ),
-                (&form.database, server.database.clone()),
-                (&form.user, server.user.clone()),
-                (&form.password, server.password.clone()),
-                (
-                    &form.root_certificate,
-                    server.root_certificate.clone().unwrap_or_default(),
-                ),
-            ],
+            | ConnectionConfig::MongoDb(crate::db::MongoConfig { server, .. }) => {
+                let mut fields = vec![
+                    (&form.name, name.clone()),
+                    (&form.host, server.host.clone()),
+                    (
+                        &form.port,
+                        server.port.map(|port| port.to_string()).unwrap_or_default(),
+                    ),
+                    (&form.database, server.database.clone()),
+                    (&form.user, server.user.clone()),
+                    (&form.password, server.password.clone()),
+                    (
+                        &form.root_certificate,
+                        server.root_certificate.clone().unwrap_or_default(),
+                    ),
+                ];
+                if config.target().takes_client_certificate() {
+                    fields.extend([
+                        (
+                            &form.client_certificate,
+                            server.client_certificate.clone().unwrap_or_default(),
+                        ),
+                        (
+                            &form.client_key,
+                            server.client_key.clone().unwrap_or_default(),
+                        ),
+                    ]);
+                }
+                fields
+            }
             // `from_url` refuses the scheme, so no URL arrives as one.
             ConnectionConfig::Snowflake(_)
             | ConnectionConfig::Spanner(_)
@@ -1448,21 +1455,14 @@ impl Workspace {
 
         // Only what was typed. A blank field is not an instruction to forget the
         // stored password.
-        if let Some(password) = password
-            && let Err(message) = store::set_password(id, &password)
-        {
-            self.note(message, cx);
-        }
-        if let Some(passphrase) = passphrase
-            && let Err(message) = store::set_ssh_passphrase(id, &passphrase)
-        {
-            self.note(message, cx);
-        }
-        if let Some(password) = proxy_password
-            && let Err(message) = store::set_proxy_password(id, &password)
-        {
-            self.note(message, cx);
-        }
+        let mut saves: Vec<_> = [
+            password.map(|password| store::set_password(id, &password)),
+            passphrase.map(|passphrase| store::set_ssh_passphrase(id, &passphrase)),
+            proxy_password.map(|password| store::set_proxy_password(id, &password)),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
         // After the write: a delete cannot be undone, and a profiles.toml that
         // failed to save, or was skipped as unreadable, still names the proxy
         // user the password was for.
@@ -1470,10 +1470,10 @@ impl Workspace {
             && !self.store_unreadable
             && orphaned_proxy_password
             && !held_by_unavailable(id, &self.unavailable)
-            && let Err(message) = store::delete_proxy_password(id)
         {
-            self.note(message, cx);
+            saves.push(store::delete_proxy_password(id));
         }
+        self.note_keychain_failures(id, saves, cx);
         // The name is the row's label.
         self.rebuild_connections(cx);
 
@@ -2379,8 +2379,7 @@ impl Workspace {
                 // Nothing new to place, so nothing to ask: the summary says
                 // what was skipped and why.
                 if fresh == 0 {
-                    let summary = workspace.add_imported(source, report, None, window, cx);
-                    return workspace.note(summary, cx);
+                    return workspace.add_imported(source, report, None, window, cx);
                 }
                 // The question takes the reading line's place, as a summary
                 // would.
@@ -2403,12 +2402,11 @@ impl Workspace {
         let Some(pending) = self.pending_import.take() else {
             return;
         };
-        let summary =
-            self.add_imported(pending.source, pending.report, pending.project, window, cx);
-        self.note(summary, cx);
+        self.add_imported(pending.source, pending.report, pending.project, window, cx);
     }
 
-    /// Returns the summary line.
+    /// Notes the summary line once the keychain has answered for every
+    /// password, so it can name one that never reached it.
     fn add_imported(
         &mut self,
         source: Source,
@@ -2416,7 +2414,7 @@ impl Workspace {
         project: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> String {
+    ) {
         let had_none = self.profiles.is_empty();
         let mut ids = Vec::new();
         let mut added = import::Report {
@@ -2424,6 +2422,7 @@ impl Workspace {
             notes: report.notes,
             ..import::Report::default()
         };
+        let mut saves = Vec::new();
         for mut imported in report.imported {
             if import::already_have(
                 self.profiles.iter().map(|profile| &profile.config),
@@ -2466,22 +2465,20 @@ impl Workspace {
             );
             if let Some(password) = password {
                 let profile = &mut self.profiles[index];
-                if let Err(message) = store::set_password(&profile.id, &password)
-                    && !added.notes.contains(&message)
-                {
-                    added.notes.push(message);
-                }
+                saves.push((
+                    profile.name.clone(),
+                    store::set_password(&profile.id, &password),
+                ));
                 if let Some(slot) = profile.config.password_mut() {
                     *slot = password;
                 }
             }
             if let Some(password) = proxy_password {
                 let profile = &mut self.profiles[index];
-                if let Err(message) = store::set_proxy_password(&profile.id, &password)
-                    && !added.notes.contains(&message)
-                {
-                    added.notes.push(message);
-                }
+                saves.push((
+                    profile.name.clone(),
+                    store::set_proxy_password(&profile.id, &password),
+                ));
                 if let Some(proxy) = profile.config.proxy_mut() {
                     proxy.password = Some(password);
                 }
@@ -2505,7 +2502,56 @@ impl Workspace {
         if had_none && !added.imported.is_empty() {
             self.activate(0, cx);
         }
-        added.summary(source)
+        // Until the summary is up, so another import's notes can't come
+        // before it and be written over.
+        self.importing = true;
+        cx.spawn(async move |workspace, cx| {
+            for (name, save) in saves {
+                if let Err(message) = save.await {
+                    let message = format!("{name}: {message}");
+                    if !added.notes.contains(&message) {
+                        added.notes.push(message);
+                    }
+                }
+            }
+            _ = workspace.update(cx, |workspace, cx| {
+                workspace.importing = false;
+                workspace.note_later(None, added.summary(source), cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Notes each of profile `id`'s `saves` that fails, once the keychain has
+    /// answered, which a prompt can put off for minutes: by then another
+    /// connection may be in front, so the note names this one, as it is
+    /// named now, since by then it may be gone.
+    fn note_keychain_failures(
+        &mut self,
+        id: &str,
+        saves: Vec<store::Pending<()>>,
+        cx: &mut Context<Self>,
+    ) {
+        if saves.is_empty() {
+            return;
+        }
+        let id = id.to_string();
+        let name = self
+            .profiles
+            .iter()
+            .find(|profile| profile.id == id)
+            .map(|profile| profile.name.clone())
+            .unwrap_or_default();
+        cx.spawn(async move |workspace, cx| {
+            for save in saves {
+                if let Err(message) = save.await {
+                    _ = workspace.update(cx, |workspace, cx| {
+                        workspace.note_later(Some(&id), format!("{name}: {message}"), cx);
+                    });
+                }
+            }
+        })
+        .detach();
     }
 
     pub(crate) fn connect_active(&mut self, cx: &mut Context<Self>) {
@@ -3943,6 +3989,7 @@ impl Workspace {
             profile.session.explorer_leaves = Arc::new(explorer.leaves);
             profile.session.explorer_highlights = Arc::new(explorer.highlights);
             profile.session.explorer_shortcuts = shortcuts.clone();
+            profile.session.explorer_category_sizes = Arc::new(explorer.category_sizes);
         }
         tree.update(cx, |tree, cx| {
             tree.set_items(items, cx);
@@ -4312,6 +4359,10 @@ fn stored_config(
         | Engine::MongoDb
         | Engine::Redis => {
             let (time_zone, properties, _) = stored_session_settings(stored, engine);
+            let client = |path: &Option<String>| {
+                path.clone()
+                    .filter(|_| Target::built_in(engine).takes_client_certificate())
+            };
             let server = ServerConfig {
                 host: stored.host.clone(),
                 port: stored.port,
@@ -4322,6 +4373,8 @@ fn stored_config(
                 password_command: stored_password_command(stored, engine),
                 sslmode,
                 root_certificate: stored.root_certificate.clone(),
+                client_certificate: client(&stored.client_certificate),
+                client_key: client(&stored.client_key),
                 statement_timeout: stored.statement_timeout.unwrap_or_default(),
                 ssm: stored.ssm.clone(),
                 proxy: stored.proxy.clone(),
@@ -4615,6 +4668,35 @@ region = 'ap-northeast-1'
         stored.ssh = None;
         stored.engine = Some("sqlite".into());
         assert!(restored_config(&stored, SslMode::VerifyFull, &[]).is_err());
+    }
+
+    #[test]
+    fn a_client_certificate_is_restored_only_where_the_target_sends_one() {
+        let text = r#"[[profiles]]
+id = 'cert'
+name = 'Certified'
+host = 'db.internal'
+port = 5432
+database = 'app'
+user = 'reader'
+client_certificate = '/c.pem'
+client_key = '/k.pem'
+"#;
+        let mut stored = store::decode_profiles(text, &[])
+            .unwrap()
+            .profiles
+            .remove(0);
+        let client = |stored: &store::StoredProfile| {
+            let (config, _) = restored_config(stored, SslMode::Require, &[]).unwrap();
+            let server = config.server().unwrap().clone();
+            (server.client_certificate, server.client_key)
+        };
+        assert_eq!(
+            client(&stored),
+            (Some("/c.pem".into()), Some("/k.pem".into()))
+        );
+        stored.engine = Some("mysql".into());
+        assert_eq!(client(&stored), (None, None));
     }
 
     #[test]

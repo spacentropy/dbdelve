@@ -181,9 +181,11 @@ fn connection_config_from(
         Some(sslmode) => SslMode::parse(&sslmode)?,
         None => SslMode::default(),
     };
-    let root_certificate = variable("PGSSLROOTCERT")
-        .map(|path| path.trim().to_string())
-        .filter(|path| !path.is_empty());
+    let path = |name: &str| {
+        variable(name)
+            .map(|path| path.trim().to_string())
+            .filter(|path| !path.is_empty())
+    };
 
     let port = port
         .map(|port| {
@@ -203,7 +205,9 @@ fn connection_config_from(
         password: variable("PGPASSWORD").unwrap_or_default(),
         password_command: None,
         sslmode,
-        root_certificate,
+        root_certificate: path("PGSSLROOTCERT"),
+        client_certificate: path("PGSSLCERT"),
+        client_key: path("PGSSLKEY"),
         // No `PG*` variable means it, and dbdelve is not inventing one.
         statement_timeout: 0,
         ssm: None,
@@ -354,6 +358,14 @@ fn main() {
                 if cx.windows().is_empty() {
                     cx.quit();
                 }
+            })
+            .detach();
+            // On the app rather than the workspace, which closing the window
+            // has already released by the time that quits. Keychain changes
+            // still queued get GPUI's quit timeout to finish in; one behind a
+            // prompt nobody answers is lost.
+            cx.on_app_quit(|_| async {
+                let _ = store::keychain_settled().await;
             })
             .detach();
 
