@@ -248,15 +248,26 @@ fn separators(gap: &str) -> Option<Range<usize>> {
     Some(first..last + 1)
 }
 
-/// What the server said, with what a retry needs to know.
+/// What the server said, with what a retry or commit needs to know.
 #[derive(Debug)]
 struct Refused {
     /// gRPC's name for it: `ABORTED`, `NOT_FOUND`. Empty where none was said.
     status: String,
+    /// The transport ended without a server answer, so a commit's outcome is
+    /// unknown.
+    unanswered: bool,
     error: DbError,
 }
 
 impl Refused {
+    fn unanswered(error: DbError) -> Self {
+        Self {
+            status: String::new(),
+            unanswered: true,
+            error,
+        }
+    }
+
     fn aborted(&self) -> bool {
         self.status == "ABORTED"
     }
@@ -271,6 +282,7 @@ impl From<DbError> for Refused {
     fn from(error: DbError) -> Self {
         Self {
             status: String::new(),
+            unanswered: false,
             error,
         }
     }
@@ -286,10 +298,14 @@ fn status_name(code: i64) -> &'static str {
     }
 }
 
-/// An error in either shape Spanner sends one: `{"error": {code, message,
-/// status}}` from the service and the emulator's stream, a bare `{code,
-/// message}` from the emulator's other calls. `None` for anything else.
+/// An error in any shape Spanner sends one: `{"error": {code, message,
+/// status}}` (or wrapped in a list by streaming REST endpoints), and a bare
+/// `{code, message}` from the emulator's other calls. `None` for anything else.
 fn error_of(body: &Value, sql: Option<&str>) -> Option<Refused> {
+    let body = body
+        .as_array()
+        .and_then(|items| items.first())
+        .unwrap_or(body);
     let error = match body.get("error") {
         Some(error) if error.is_object() => error,
         _ => body,
@@ -301,6 +317,7 @@ fn error_of(body: &Value, sql: Option<&str>) -> Option<Refused> {
     };
     Some(Refused {
         status,
+        unanswered: false,
         error: DbError {
             message: message.to_string(),
             position: sql.and_then(|sql| position(message, sql)),
@@ -515,6 +532,16 @@ fn fields(kind: &Value) -> &[Value] {
     kind["structType"]["fields"]
         .as_array()
         .map_or(&[], Vec::as_slice)
+}
+
+fn columns(declared: &[Value]) -> Vec<Column> {
+    declared
+        .iter()
+        .map(|field| Column {
+            name: field["name"].as_str().unwrap_or_default().to_string(),
+            data_type: Some(type_name(&field["type"])),
+        })
+        .collect()
 }
 
 /// A value as text: a scalar as the server sent it, which is already its
@@ -856,7 +883,7 @@ impl Connection {
                 let mut result = self.read(last, run, fetch)?;
                 if earlier.is_empty() && !result.columns.is_empty() {
                     (result.edit, result.read_only_reason) =
-                        self.edit_target(last, &result.columns);
+                        self.edit_target(last, &result.columns, run);
                 }
                 result
             }
@@ -945,7 +972,7 @@ impl Connection {
                 false,
                 &mut begun,
             ),
-            _ => self.batch(session, statements, begin, run),
+            _ => self.batch(session, statements, begin, run, fetch),
         };
         let Streamed {
             mut result,
@@ -983,7 +1010,17 @@ impl Connection {
             if let Some(token) = &token {
                 body["precommitToken"] = token.clone();
             }
-            let answer = self.call("POST", &format!("{session}:commit"), Some(&body))?;
+            let answer = self
+                .call("POST", &format!("{session}:commit"), Some(&body))
+                .map_err(|mut refused| {
+                    if refused.unanswered {
+                        refused.error.message = format!(
+                            "{} The write may or may not have been saved.",
+                            refused.error.message
+                        );
+                    }
+                    refused
+                })?;
             match answer.get("precommitToken") {
                 Some(newer) if answer.get("commitTimestamp").is_none() => {
                     token = Some(newer.clone());
@@ -1009,6 +1046,7 @@ impl Connection {
         statements: &[&str],
         begin: Value,
         run: &Run,
+        fetch: Fetch,
     ) -> Result<Streamed, Refused> {
         let body = json!({
             "transaction": begin,
@@ -1038,6 +1076,7 @@ impl Connection {
         if code != 0 || sets.len() < statements.len() {
             let mut refused = error_of(&answer["status"], None).unwrap_or_else(|| Refused {
                 status: status_name(code).to_string(),
+                unanswered: false,
                 error: plain_error(format!(
                     "Spanner stopped the batch with status {code} and said nothing more \
                      about why."
@@ -1048,9 +1087,10 @@ impl Connection {
             }
             let failed = sets.len();
             refused.error = DbError {
-                position: statements
-                    .get(failed)
-                    .and_then(|sql| position(&refused.error.message, sql)),
+                position: statements.get(failed).and_then(|sql| {
+                    let base = sql.as_ptr() as usize - statements[0].as_ptr() as usize;
+                    Some(base + position(&refused.error.message, sql)?)
+                }),
                 message: format!(
                     "Statement {} of {} failed, and none of the batch was applied: {}",
                     failed + 1,
@@ -1060,15 +1100,39 @@ impl Connection {
             };
             return Err(refused);
         }
-        let rows = sets
+        let rows_affected = sets
             .iter()
             .filter_map(|set| set["stats"]["rowCountExact"].as_str()?.parse::<u64>().ok())
             .sum();
+        let mut result = QueryResult {
+            rows_affected: Some(rows_affected),
+            ..QueryResult::default()
+        };
+        if let Some(last) = sets.last()
+            && let Some(declared) = last["metadata"]["rowType"]["fields"].as_array()
+            && !declared.is_empty()
+        {
+            let kinds: Vec<&Value> = declared.iter().map(|field| &field["type"]).collect();
+            result.columns = columns(declared);
+            let returned = last["rows"].as_array().map_or(&[][..], Vec::as_slice);
+            let limit = fetch.limit.unwrap_or(returned.len());
+            for cells in returned.iter().take(limit) {
+                let row = Row::new(
+                    cells
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .zip(&kinds)
+                        .map(|(value, kind)| render(value.clone(), kind)),
+                )
+                .map_err(Refused::from)?;
+                result.bytes += row.text_len();
+                result.rows.push(row);
+            }
+            result.capped_from = (returned.len() > result.rows.len()).then_some(returned.len());
+        }
         Ok(Streamed {
-            result: QueryResult {
-                rows_affected: Some(rows),
-                ..QueryResult::default()
-            },
+            result,
             transaction,
             precommit: answer.get("precommitToken").cloned(),
         })
@@ -1232,13 +1296,7 @@ impl Connection {
                     && let Some(declared) = metadata["rowType"]["fields"].as_array()
                 {
                     kinds = declared.iter().map(|field| field["type"].clone()).collect();
-                    result.columns = declared
-                        .iter()
-                        .map(|field| Column {
-                            name: field["name"].as_str().unwrap_or_default().to_string(),
-                            data_type: Some(type_name(&field["type"])),
-                        })
-                        .collect();
+                    result.columns = columns(declared);
                     if let Some(feed) = fetch.feed {
                         feed.begin(result.columns.clone());
                     }
@@ -1343,7 +1401,9 @@ impl Connection {
             .limit(u64::MAX)
             .read_to_vec()
             .map_err(|error| {
-                plain_error(format!("Spanner's answer was not read whole: {error}."))
+                Refused::unanswered(plain_error(format!(
+                    "Spanner's answer was not read whole: {error}."
+                )))
             })?;
         serde_json::from_slice(&bytes).map_err(|error| {
             plain_error(format!("Spanner's answer was not understood: {error}.")).into()
@@ -1379,10 +1439,10 @@ impl Connection {
             _ => sent!(self.agent.get(&url)).call(),
         };
         let mut response = sent.map_err(|error| {
-            plain_error(format!(
+            Refused::unanswered(plain_error(format!(
                 "Spanner at {} was not reached: {error}.",
                 self.config.endpoint()
-            ))
+            )))
         })?;
         let status = response.status().as_u16();
         if status == 200 {
@@ -1397,6 +1457,7 @@ impl Connection {
                 _ => "",
             }
             .to_string(),
+            unanswered: false,
             // The emulator drops a statement's error text over REST and
             // answers with an empty body.
             error: plain_error(format!(
@@ -1562,7 +1623,12 @@ impl Connection {
     /// name, case-blind. A row is named by its primary key, and only where
     /// every key column takes a quoted literal: a bare number names no row
     /// the write gate admits.
-    fn edit_target(&self, sql: &str, columns: &[Column]) -> (Option<EditTarget>, Option<String>) {
+    fn edit_target(
+        &self,
+        sql: &str,
+        columns: &[Column],
+        run: &Run,
+    ) -> (Option<EditTarget>, Option<String>) {
         let Some(read) = table_read(Engine::Spanner, sql) else {
             return (None, None);
         };
@@ -1572,43 +1638,42 @@ impl Connection {
             _ => return (None, None),
         };
         let literal = |value: &str| Engine::Spanner.quote_literal(value);
-        let lookup = |sql: String| self.internal_query(&sql).ok();
-        let Some(found) = lookup(format!(
-            "SELECT TABLE_SCHEMA, TABLE_NAME FROM INFORMATION_SCHEMA.TABLES \
-             WHERE TABLE_TYPE = 'BASE TABLE' AND LOWER(TABLE_SCHEMA) = LOWER({}) \
-             AND LOWER(TABLE_NAME) = LOWER({})",
+        let query = format!(
+            "SELECT t.TABLE_SCHEMA, t.TABLE_NAME, c.COLUMN_NAME, c.SPANNER_TYPE, \
+             c.IS_GENERATED, k.ORDINAL_POSITION \
+             FROM INFORMATION_SCHEMA.TABLES AS t \
+             JOIN INFORMATION_SCHEMA.COLUMNS AS c \
+               ON c.TABLE_SCHEMA = t.TABLE_SCHEMA AND c.TABLE_NAME = t.TABLE_NAME \
+             LEFT JOIN INFORMATION_SCHEMA.INDEX_COLUMNS AS k \
+               ON k.TABLE_SCHEMA = c.TABLE_SCHEMA AND k.TABLE_NAME = c.TABLE_NAME \
+              AND k.COLUMN_NAME = c.COLUMN_NAME AND k.INDEX_TYPE = 'PRIMARY_KEY' \
+              AND k.ORDINAL_POSITION IS NOT NULL \
+             WHERE t.TABLE_TYPE = 'BASE TABLE' \
+               AND LOWER(t.TABLE_SCHEMA) = LOWER({}) \
+               AND LOWER(t.TABLE_NAME) = LOWER({}) \
+             ORDER BY c.ORDINAL_POSITION",
             literal(schema),
             literal(table)
-        )) else {
+        );
+        let Ok(described) = self.read(&query, run, Fetch::default()) else {
             return (None, None);
         };
-        let [row] = found.rows.as_slice() else {
+        let Some(first) = described.rows.first() else {
             return (None, None);
         };
-        let (Some(schema), Some(table)) = (row.get(0), row.get(1)) else {
+        let (Some(schema), Some(table)) = (first.get(0), first.get(1)) else {
             return (None, None);
         };
         let (schema, table) = (schema.to_string(), table.to_string());
-        let within = format!(
-            "TABLE_SCHEMA = {} AND TABLE_NAME = {}",
-            literal(&schema),
-            literal(&table)
-        );
-        let (Some(described), Some(keyed)) = (
-            lookup(format!(
-                "SELECT COLUMN_NAME, SPANNER_TYPE, IS_GENERATED FROM INFORMATION_SCHEMA.COLUMNS \
-                 WHERE {within} ORDER BY ORDINAL_POSITION"
-            )),
-            lookup(format!(
-                "SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.INDEX_COLUMNS \
-                 WHERE {within} AND INDEX_TYPE = 'PRIMARY_KEY' AND ORDINAL_POSITION IS NOT NULL \
-                 ORDER BY ORDINAL_POSITION"
-            )),
-        ) else {
+        if described
+            .rows
+            .iter()
+            .any(|row| row.get(0) != Some(schema.as_str()) || row.get(1) != Some(table.as_str()))
+        {
             return (None, None);
-        };
+        }
         let cell = |row: &Row, at: usize| row.get(at).unwrap_or_default().to_string();
-        let names: Vec<String> = described.rows.iter().map(|row| cell(row, 0)).collect();
+        let names: Vec<String> = described.rows.iter().map(|row| cell(row, 2)).collect();
         let origins: Vec<Option<String>> = read
             .columns
             .iter()
@@ -1635,10 +1700,22 @@ impl Connection {
             described
                 .rows
                 .iter()
-                .find(|row| row.get(0) == Some(name))
-                .map(|row| (cell(row, 1), row.get(2) == Some("ALWAYS")))
+                .find(|row| row.get(2) == Some(name))
+                .map(|row| (cell(row, 3), row.get(4) == Some("ALWAYS")))
         };
-        let key: Vec<String> = keyed.rows.iter().map(|row| cell(row, 0)).collect();
+        let mut keyed: Vec<(i64, String)> = described
+            .rows
+            .iter()
+            .filter_map(|row| Some((row.get(5)?.parse().ok()?, cell(row, 2))))
+            .collect();
+        keyed.sort_by_key(|(position, _)| *position);
+        let key: Vec<String> = keyed.into_iter().map(|(_, name)| name).collect();
+        if key.is_empty() {
+            return (
+                None,
+                Some("The rows cannot be written back: this table has no key columns.".into()),
+            );
+        }
         let Some(keys) = key
             .iter()
             .map(|name| {
@@ -1647,7 +1724,6 @@ impl Connection {
                     .position(|origin| origin.as_ref() == Some(name))
             })
             .collect::<Option<Vec<usize>>>()
-            .filter(|keys| !keys.is_empty())
         else {
             return (
                 None,
@@ -2090,6 +2166,12 @@ mod dialect {
                 &["SELECT '''it's; x'''", "SELECT 2"],
             ),
             ("SELECT 1 # c; d\n; SELECT 2", &["SELECT 1", "SELECT 2"]),
+            (
+                "INSERT INTO firsts (tag) SELECT x FROM posts, UNNEST(posts.tags) AS x WITH OFFSET AS o WHERE o = 0",
+                &[
+                    "INSERT INTO firsts (tag) SELECT x FROM posts, UNNEST(posts.tags) AS x WITH OFFSET AS o WHERE o = 0",
+                ],
+            ),
         ] {
             assert_eq!(split(sql), statements, "{sql}");
         }
@@ -2515,7 +2597,10 @@ mod live {
             "",
             "singers",
             &[
-                ("score", crate::result_grid::NewValue::Value("-7.5".into())),
+                (
+                    "score",
+                    crate::result_grid::NewValue::Value("-1234567890123456.78".into()),
+                ),
                 ("ok", crate::result_grid::NewValue::Value("false".into())),
                 ("f", crate::result_grid::NewValue::Value("3".into())),
             ],
@@ -2526,14 +2611,29 @@ mod live {
         assert_eq!(gated(&update).rows_affected, Some(1));
         let row = run(
             &connection,
-            "SELECT CAST(score AS STRING), ok, f FROM singers WHERE id = -9001",
+            "SELECT CAST(score AS STRING), ok, f FROM singers \
+             WHERE id = -9001 AND score = -1234567890123456.78",
         )
         .expect("read");
         assert_eq!(
             (0..3)
                 .map(|at| row.rows[0].get(at).map(str::to_string))
                 .collect::<Vec<_>>(),
-            [Some("-7.5".into()), Some("false".into()), Some("3".into())]
+            [
+                Some("-1234567890123456.78".into()),
+                Some("false".into()),
+                Some("3".into())
+            ]
+        );
+        assert!(
+            run(
+                &connection,
+                "SELECT id FROM singers WHERE id = -9001 AND score = -1234567890123456.79",
+            )
+            .expect("read")
+            .rows
+            .is_empty(),
+            "a bare NUMERIC comparison must not round through FLOAT64"
         );
         let delete = delete_row(Engine::Spanner, "", "singers", &id, &numbers).expect("a key");
         assert_eq!(gated(&delete).rows_affected, Some(1));
@@ -2605,12 +2705,23 @@ mod live {
     fn live_the_catalog_and_a_structure_are_read() {
         let connection = live();
         let catalog = connection.catalog().expect("a catalog");
-        eprintln!("{catalog:#?}");
+        let relations: Vec<&str> = catalog.schemas[0]
+            .relations
+            .iter()
+            .map(|relation| relation.name.as_str())
+            .collect();
+        assert!(relations.contains(&"singers"), "{relations:?}");
+        assert!(relations.contains(&"albums"), "{relations:?}");
         let structure = connection.structure("", "albums").expect("a structure");
-        eprintln!("{structure:#?}");
-        eprintln!("{:#?}", connection.databases().expect("databases"));
-        eprintln!("{}", connection.ddl("", "albums").expect("ddl"));
-        assert!(structure.row_key() == ["id", "album_id"]);
+        assert_eq!(structure.row_key(), ["id", "album_id"]);
+        let databases = connection.databases().expect("databases");
+        assert!(
+            databases.names.iter().any(|name| name == "dbdelve_dev"),
+            "{databases:?}"
+        );
+        assert_eq!(databases.current.as_deref(), Some("dbdelve_dev"));
+        let ddl = connection.ddl("", "albums").expect("ddl");
+        assert!(ddl.contains("CREATE TABLE albums"), "{ddl}");
     }
 }
 
@@ -2744,6 +2855,22 @@ mod offline {
                 .iter()
                 .all(|request| request.header("authorization").is_none())
         );
+    }
+
+    #[test]
+    fn a_cached_token_is_reminted_when_wall_clock_reaches_its_margin() {
+        let credential =
+            from_json(&service_account(), "key.json", false).expect("a service account");
+        let auth = Auth::new(credential);
+        let agent = ureq::Agent::new_with_defaults();
+        let first = auth.token_at(&agent, 1_000).expect("minted");
+        assert_eq!(auth.token_at(&agent, 4_299).expect("reused"), first);
+        // 300 seconds left is inside the refresh margin, and a jump past
+        // expiry (such as across sleep) must also mint a fresh token.
+        let refreshed = auth.token_at(&agent, 4_300).expect("reminted at margin");
+        assert_ne!(refreshed, first);
+        let after_sleep = auth.token_at(&agent, 15_000).expect("reminted after sleep");
+        assert_ne!(after_sleep, refreshed);
     }
 
     #[test]
@@ -2940,6 +3067,45 @@ mod offline {
         let error = run(&emulated(&mock), "SELECT *\nFROM nope").expect_err("refused");
         assert_eq!(error.message, "Table not found: nope [at 2:6]");
         assert_eq!(error.position, Some("SELECT *\nFROM ".len()));
+    }
+
+    #[test]
+    fn a_streaming_error_in_a_list_keeps_its_message_position_and_session_recovery() {
+        let mock = Mock::start();
+        mock.on(
+            "POST",
+            ":executeStreamingSql",
+            "nope",
+            [Response::json(
+                400,
+                json!([{"error": {"code": 400, "status": "INVALID_ARGUMENT",
+                    "message": "Table not found: nope [at 2:6]"}}]),
+            )],
+        );
+        let connection = emulated(&mock);
+        let error = run(&connection, "SELECT *\nFROM nope").expect_err("refused");
+        assert_eq!(error.message, "Table not found: nope [at 2:6]");
+        assert_eq!(error.position, Some("SELECT *\nFROM ".len()));
+
+        mock.on(
+            "POST",
+            ":executeStreamingSql",
+            "SELECT 1",
+            [
+                Response::json(
+                    404,
+                    json!([{"error": {"code": 404, "status": "NOT_FOUND",
+                        "message": "Session not found: gone"}}]),
+                ),
+                Response::stream(
+                    Framing::Array,
+                    &[metadata(&[("n", "INT64")]), json!({"values": ["1"]})],
+                ),
+            ],
+        );
+        let result = run(&connection, "SELECT 1").expect("retried on a fresh session");
+        assert_eq!(rows(&result), [[Some("1")]]);
+        assert_eq!(mock.sent("/sessions").len(), 2);
     }
 
     #[test]
@@ -3290,6 +3456,40 @@ mod offline {
     }
 
     #[test]
+    fn an_unanswered_commit_says_the_write_may_or_may_not_have_been_saved() {
+        for response in [Response::closed(), Response::truncated(200, "{\"commit")] {
+            let mock = Mock::start();
+            writable(&mock);
+            mock.on("POST", ":commit", "", [response]);
+            let error = run(&emulated(&mock), "UPDATE t SET a = 'x' WHERE k = 'y'")
+                .expect_err("unanswered");
+            assert!(
+                error.message.contains("may or may not have been saved"),
+                "{}",
+                error.message
+            );
+            assert_eq!(mock.sent(":commit").len(), 1, "must not retry");
+        }
+
+        let mock = Mock::start();
+        writable(&mock);
+        mock.on(
+            "POST",
+            ":commit",
+            "",
+            [Response::json(
+                400,
+                json!({"error": {"code": 400, "status": "FAILED_PRECONDITION",
+                    "message": "Transaction failed precondition."}}),
+            )],
+        );
+        let error =
+            run(&emulated(&mock), "UPDATE t SET a = 'x' WHERE k = 'y'").expect_err("refused");
+        assert_eq!(error.message, "Transaction failed precondition.");
+        assert!(!error.message.contains("may or may not have been saved"));
+    }
+
+    #[test]
     fn an_aborted_write_is_run_again_whole() {
         let mock = Mock::start();
         writable(&mock);
@@ -3348,14 +3548,15 @@ mod offline {
                 200,
                 json!({"resultSets": [
                 {"metadata": {"transaction": {"id": "YmFk"}}, "stats": {"rowCountExact": "1"}},
-            ], "status": {"code": 6, "message": "Row [2] already exists"}}),
+            ], "status": {"code": 6, "message": "Row [2] already exists [at 1:18]"}}),
             )],
         );
         let error = run(&emulated(&mock), edits).expect_err("refused");
         assert_eq!(
             error.message,
-            "Statement 2 of 2 failed, and none of the batch was applied: Row [2] already exists"
+            "Statement 2 of 2 failed, and none of the batch was applied: Row [2] already exists [at 1:18]"
         );
+        assert_eq!(error.position, edits.find("'y'"));
         assert_eq!(
             mock.sent(":rollback")[0].body,
             json!({"transactionId": "YmFk"})
@@ -3388,6 +3589,72 @@ mod offline {
             json!({"transactionId": "bXV0ZQ=="})
         );
         assert_eq!(mock.sent(":commit").len(), 1, "a silent failure committed");
+    }
+
+    #[test]
+    fn a_batch_keeps_the_last_statements_then_return_rows() {
+        let mock = Mock::start();
+        writable(&mock);
+        let response = json!({
+            "resultSets": [
+                {
+                    "metadata": {
+                        "transaction": {"id": "dGhlbg=="},
+                        "rowType": {"fields": [{"name": "id", "type": {"code": "INT64"}}]},
+                    },
+                    "rows": [["1"]],
+                    "stats": {"rowCountExact": "1"},
+                },
+                {
+                    "metadata": {
+                        "rowType": {"fields": [
+                            {"name": "id", "type": {"code": "INT64"}},
+                            {"name": "name", "type": {"code": "STRING"}},
+                        ]},
+                    },
+                    "rows": [["2", "Ada"], ["3", null]],
+                    "stats": {"rowCountExact": "2"},
+                },
+            ],
+            "status": {},
+        });
+        let sql = "INSERT INTO t (id) VALUES (1) THEN RETURN id;\n\
+                   INSERT INTO t (id, name) VALUES (2, 'Ada'), (3, NULL) THEN RETURN id, name";
+        mock.on(
+            "POST",
+            ":executeBatchDml",
+            "",
+            [
+                Response::json(200, response.clone()),
+                Response::json(200, response),
+            ],
+        );
+        let connection = emulated(&mock);
+        let result = run(&connection, sql).expect("written");
+        assert_eq!(result.rows_affected, Some(3));
+        assert_eq!(
+            result
+                .columns
+                .iter()
+                .map(|column| (column.name.as_str(), column.data_type.as_deref()))
+                .collect::<Vec<_>>(),
+            [("id", Some("INT64")), ("name", Some("STRING"))]
+        );
+        assert_eq!(rows(&result), [[Some("2"), Some("Ada")], [Some("3"), None]]);
+        assert_eq!(result.capped_from, None);
+
+        let capped = connection
+            .query(
+                sql,
+                &CancelToken::default(),
+                Fetch {
+                    limit: Some(1),
+                    ..Fetch::default()
+                },
+            )
+            .expect("capped");
+        assert_eq!(rows(&capped), [[Some("2"), Some("Ada")]]);
+        assert_eq!(capped.capped_from, Some(2));
     }
 
     #[test]
@@ -3559,16 +3826,13 @@ mod offline {
         );
     }
 
-    fn described(mock: &Mock, table: &str, key: &str, generated: &str, columns: &[(&str, &str)]) {
-        reads(
-            mock,
-            Framing::Array,
-            "INFORMATION_SCHEMA.TABLES WHERE TABLE_TYPE",
-            &[
-                metadata(&[("TABLE_SCHEMA", "STRING"), ("TABLE_NAME", "STRING")]),
-                json!({"values": ["", table]}),
-            ],
-        );
+    fn described(
+        mock: &Mock,
+        table: &str,
+        keys: &[&str],
+        generated: &str,
+        columns: &[(&str, &str)],
+    ) {
         let mut values = Vec::new();
         for (name, kind) in columns {
             let made = if *name == generated {
@@ -3576,28 +3840,34 @@ mod offline {
             } else {
                 "NEVER"
             };
-            values.extend([json!(name), json!(kind), json!(made)]);
+            let key_pos = keys
+                .iter()
+                .position(|key| key == name)
+                .map(|at| json!((at + 1).to_string()))
+                .unwrap_or(Value::Null);
+            values.extend([
+                json!(""),
+                json!(table),
+                json!(name),
+                json!(kind),
+                json!(made),
+                key_pos,
+            ]);
         }
         reads(
             mock,
             Framing::Array,
-            "FROM INFORMATION_SCHEMA.COLUMNS",
+            "INFORMATION_SCHEMA.TABLES AS t",
             &[
                 metadata(&[
+                    ("TABLE_SCHEMA", "STRING"),
+                    ("TABLE_NAME", "STRING"),
                     ("COLUMN_NAME", "STRING"),
                     ("SPANNER_TYPE", "STRING"),
                     ("IS_GENERATED", "STRING"),
+                    ("ORDINAL_POSITION", "INT64"),
                 ]),
                 json!({"values": values}),
-            ],
-        );
-        reads(
-            mock,
-            Framing::Array,
-            "INDEX_TYPE = 'PRIMARY_KEY'",
-            &[
-                metadata(&[("COLUMN_NAME", "STRING")]),
-                json!({"values": [key]}),
             ],
         );
     }
@@ -3621,7 +3891,7 @@ mod offline {
             ("rank", "INT64"),
             ("tag", "BYTES(16)"),
         ];
-        described(&mock, "labels", "name", "", &columns);
+        described(&mock, "labels", &["name"], "", &columns);
         let labels = result();
         let target = labels.edit.expect("keyed by a string");
         assert_eq!(
@@ -3629,17 +3899,25 @@ mod offline {
             ("", "labels")
         );
         assert_eq!(target.keys, [0]);
+        // One joined catalog query, not three.
+        assert_eq!(
+            mock.sent(":executeStreamingSql")
+                .iter()
+                .filter(|request| request.raw.contains("INFORMATION_SCHEMA.TABLES"))
+                .count(),
+            1
+        );
         // BYTES take no literal the gate admits.
         assert_eq!(
             target.columns,
             [Some("name".into()), Some("rank".into()), None]
         );
 
-        described(&mock, "labels", "rank", "", &columns);
-        let numbered = result().edit.expect("keyed by a number");
-        assert_eq!(numbered.keys, [1]);
+        described(&mock, "labels", &["rank", "name"], "", &columns);
+        let numbered = result().edit.expect("keyed by a composite key");
+        assert_eq!(numbered.keys, [1, 0]);
 
-        described(&mock, "labels", "rank", "rank", &columns);
+        described(&mock, "labels", &["rank"], "rank", &columns);
         let computed = result();
         assert!(computed.edit.is_none());
         assert!(
@@ -3651,7 +3929,7 @@ mod offline {
             computed.read_only_reason
         );
 
-        described(&mock, "labels", "tag", "", &columns);
+        described(&mock, "labels", &["tag"], "", &columns);
         let tagged = result();
         assert!(tagged.edit.is_none());
         assert!(
@@ -3661,6 +3939,14 @@ mod offline {
                 .is_some_and(|why| why.contains("tag (BYTES(16))")),
             "{:?}",
             tagged.read_only_reason
+        );
+
+        described(&mock, "labels", &[], "", &columns);
+        let singleton = result();
+        assert!(singleton.edit.is_none());
+        assert_eq!(
+            singleton.read_only_reason.as_deref(),
+            Some("The rows cannot be written back: this table has no key columns.")
         );
     }
 

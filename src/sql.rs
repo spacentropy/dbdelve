@@ -71,6 +71,14 @@ impl Buffer {
                 .into_iter()
                 .flat_map(|batch| tsql_statements(sql, batch))
                 .collect(),
+            // A buffer the tokenizer cannot read whole is mid-typing; the
+            // grammar recovers from what it cannot read.
+            Syntax::Sql if engine.spec().sql.statement_split == StatementSplit::Tokens => {
+                located_tokens(parser(engine.spec().sql.parser_dialect).as_ref(), sql).map_or_else(
+                    || statements_in(&as_grammar_reads(engine, sql)),
+                    |tokens| between_semicolons(&tokens),
+                )
+            }
             Syntax::Sql => statements_in(&as_grammar_reads(engine, sql)),
             Syntax::Mongo => crate::mql::statements(sql),
             Syntax::Redis => crate::redis_cmd::statements(sql),
@@ -7766,10 +7774,14 @@ mod tests {
             "BEGIN SELECT 1; SELECT 2; END",
             "SELECT 1\nGO\nSELECT 2",
         ] {
-            for engine in Engine::ALL
-                .into_iter()
-                .filter(|e| !matches!(e, Engine::SqlServer | Engine::MongoDb | Engine::Redis))
-            {
+            // Spanner is cut by its tokenizer: GoogleSQL has no block to
+            // hold a `;`, and its quoting and `WITH OFFSET` are not the grammar's.
+            for engine in Engine::ALL.into_iter().filter(|e| {
+                !matches!(
+                    e,
+                    Engine::SqlServer | Engine::MongoDb | Engine::Redis | Engine::Spanner
+                )
+            }) {
                 assert_eq!(
                     Buffer::for_engine(engine, sql).statements(),
                     Buffer::parse(sql).statements(),

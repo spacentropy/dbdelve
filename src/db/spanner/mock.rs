@@ -33,6 +33,15 @@ pub struct Response {
     body: Vec<u8>,
     /// Bytes sent, then a pause before the rest; `None` sends it whole.
     stall: Option<(usize, Duration)>,
+    /// Close the connection without sending a response, or cut the body short
+    /// of its advertised `Content-Length`.
+    cut: Option<Cut>,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Cut {
+    BeforeHeaders,
+    MidBody,
 }
 
 impl Response {
@@ -45,6 +54,21 @@ impl Response {
             status,
             body: body.as_bytes().to_vec(),
             stall: None,
+            cut: None,
+        }
+    }
+
+    pub fn closed() -> Self {
+        Self {
+            cut: Some(Cut::BeforeHeaders),
+            ..Self::text(200, "")
+        }
+    }
+
+    pub fn truncated(status: u16, body: &str) -> Self {
+        Self {
+            cut: Some(Cut::MidBody),
+            ..Self::text(status, body)
         }
     }
 
@@ -279,11 +303,17 @@ fn read_request(stream: &TcpStream) -> Option<Request> {
 }
 
 fn write_response(mut stream: TcpStream, response: &Response) -> std::io::Result<()> {
+    if matches!(response.cut, Some(Cut::BeforeHeaders)) {
+        return stream.shutdown(std::net::Shutdown::Both);
+    }
+    let advertised = match response.cut {
+        Some(Cut::MidBody) => response.body.len() + 16,
+        _ => response.body.len(),
+    };
     let head = format!(
         "HTTP/1.1 {} Mock\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
          Connection: close\r\n\r\n",
-        response.status,
-        response.body.len()
+        response.status, advertised
     );
     stream.write_all(head.as_bytes())?;
     match response.stall {

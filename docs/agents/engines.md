@@ -1354,7 +1354,8 @@ Decided, and not to be re-litigated:
   where `Fetch::reads_only` says so, or by Cancel, which aborts the watched
   read (`clickhouse::http::Watch`), which gRPC checks on the same tick
   between its awaits, dropping the stream; a write is rolled back if Cancel lands
-  before its commit, and the commit itself is not watched; a schema change is
+  before its commit, and the commit itself is not watched (a commit that gets
+  no server answer says the write may or may not have been saved); a schema change is
   asked to `:cancel`, and what it applied stays (`db::cancel_cost`). The
   statement timeout is the client's idle bound on the response, with no
   slack, as the server is sent no timeout of its own (`Bounds::exact`); a
@@ -1364,7 +1365,8 @@ Decided, and not to be re-litigated:
   `{"result": …}` a line. A chunked value is merged by the reference's rules.
   Values arrive as JSON beside their types and are kept as sent (`BYTES` as
   base64); an `ARRAY` or `STRUCT` is written out as JSON by its element types.
-  An error is read in both shapes, `{"error": {…}}` and the emulator's bare
+  An error is read in any shape Spanner sends it, `{"error": {…}}` (or wrapped
+  in a list by a streaming endpoint) and the emulator's bare
   `{code, message}`, its `[at line:column]` turned into a position; an empty
   400, which is how the emulator reports most statement errors over REST, says
   only that.

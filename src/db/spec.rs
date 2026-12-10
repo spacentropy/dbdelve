@@ -772,6 +772,12 @@ pub enum StatementSplit {
     Semicolon,
     /// T-SQL batches separated by `GO` lines.
     Batches,
+    /// At each `;` sqlparser's tokenizer for the dialect finds outside a
+    /// string or comment: GoogleSQL's `\'`, triple-quoted strings, `#`
+    /// comments and `WITH OFFSET`, which the grammar reads otherwise, ending a
+    /// string early, taking `#` for an operator or opening a new statement at
+    /// `WITH`. GoogleSQL has no block holding a `;`.
+    Tokens,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1599,6 +1605,7 @@ pub(crate) const SPANNER: EngineSpec = EngineSpec {
         stateless_requests: true,
         // No Explain: a plan is a mode of the request rather than a
         // statement, and its shape is one `explain.rs` does not read.
+        statement_split: StatementSplit::Tokens,
         bare_literals: true,
         // GoogleSQL quotes names with backticks, and `"…"` is a string.
         double_quoted_strings: true,

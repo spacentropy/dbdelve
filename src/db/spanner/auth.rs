@@ -8,7 +8,7 @@
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::Mutex;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use ring::signature::RsaKeyPair;
 use serde_json::{Value, json};
@@ -20,12 +20,12 @@ use super::super::{DbError, plain_error};
 const AUDIENCE: &str = "https://spanner.googleapis.com/";
 
 /// The most a self-signed token may claim, and what Google's token endpoint
-/// hands out.
-const LIFETIME: Duration = Duration::from_secs(3600);
+/// hands out, in seconds.
+const LIFETIME: u64 = 3600;
 
 /// Minted again once this little of a token's life is left, so one does not
 /// expire on its way to the server.
-const MARGIN: Duration = Duration::from_secs(300);
+const MARGIN: u64 = 300;
 
 const TOKEN_URI: &str = "https://oauth2.googleapis.com/token";
 
@@ -59,10 +59,12 @@ impl std::fmt::Debug for Credential {
     }
 }
 
-/// A credential and the token it last produced.
+/// A credential and the token it last produced, with its expiry in wall-clock
+/// epoch seconds (`Instant` pauses across sleep on macOS and Linux, while
+/// bearer tokens expire on real time).
 pub struct Auth {
     pub credential: Credential,
-    token: Mutex<Option<(String, Instant)>>,
+    token: Mutex<Option<(String, u64)>>,
 }
 
 impl Auth {
@@ -92,19 +94,23 @@ impl Auth {
     }
 
     fn token(&self, agent: &ureq::Agent) -> Result<String, DbError> {
+        self.token_at(agent, epoch_seconds())
+    }
+
+    pub(super) fn token_at(&self, agent: &ureq::Agent, now: u64) -> Result<String, DbError> {
         let mut cached = self
             .token
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some((token, expires)) = cached.as_ref()
-            && expires.saturating_duration_since(Instant::now()) > MARGIN
+            && expires.saturating_sub(now) > MARGIN
         {
             return Ok(token.clone());
         }
         let (token, life) = match &self.credential {
             Credential::Emulator => unreachable!("the emulator takes no token"),
             Credential::ServiceAccount { email, key_id, key } => {
-                (self_signed(email, key_id, key, epoch_seconds())?, LIFETIME)
+                (self_signed(email, key_id, key, now)?, LIFETIME)
             }
             Credential::User {
                 token_uri,
@@ -114,7 +120,7 @@ impl Auth {
                 ..
             } => exchanged(agent, token_uri, client_id, client_secret, refresh_token)?,
         };
-        *cached = Some((token.clone(), Instant::now() + life));
+        *cached = Some((token.clone(), now.saturating_add(life)));
         Ok(token)
     }
 }
@@ -138,7 +144,7 @@ pub fn self_signed(
         "sub": email,
         "aud": AUDIENCE,
         "iat": now,
-        "exp": now + LIFETIME.as_secs(),
+        "exp": now + LIFETIME,
     });
     signed_jwt(
         &json!({"alg": "RS256", "typ": "JWT", "kid": key_id}),
@@ -147,14 +153,14 @@ pub fn self_signed(
     )
 }
 
-/// An access token for a refresh token, and how long it is good for.
+/// An access token for a refresh token, and how many seconds it is good for.
 fn exchanged(
     agent: &ureq::Agent,
     token_uri: &str,
     client_id: &str,
     client_secret: &str,
     refresh_token: &str,
-) -> Result<(String, Duration), DbError> {
+) -> Result<(String, u64), DbError> {
     let refused = |detail: String| {
         plain_error(format!(
             "The application default credentials were refused: {detail}"
@@ -181,8 +187,8 @@ fn exchanged(
     let token = body["access_token"]
         .as_str()
         .ok_or_else(|| refused("the answer held no access token.".into()))?;
-    let life = body["expires_in"].as_u64().unwrap_or(LIFETIME.as_secs());
-    Ok((token.to_string(), Duration::from_secs(life)))
+    let life = body["expires_in"].as_u64().unwrap_or(LIFETIME);
+    Ok((token.to_string(), life))
 }
 
 /// The credential a profile signs in with: the key file it names, or the

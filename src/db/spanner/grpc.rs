@@ -270,7 +270,10 @@ type Failure = Box<dyn Error + Send + Sync>;
 
 /// `what`, with the authority in its `{}`, failed with `error`.
 fn unreached(what: &str, authority: &str, error: impl Display) -> Refused {
-    plain_error(format!("{}: {error}.", what.replace("{}", authority))).into()
+    Refused::unanswered(plain_error(format!(
+        "{}: {error}.",
+        what.replace("{}", authority)
+    )))
 }
 
 /// One call's answer, a message at a time.
@@ -297,12 +300,12 @@ impl Stream {
             }
             if self.ended {
                 if !self.buffer.is_empty() {
-                    return Err(plain_error(super::CUT_OFF.into()).into());
+                    return Err(Refused::unanswered(plain_error(super::CUT_OFF.into())));
                 }
                 return match self.status.take() {
                     Some(Err(refused)) => Err(refused),
                     Some(Ok(())) => Ok(None),
-                    None => Err(plain_error(super::CUT_OFF.into()).into()),
+                    None => Err(Refused::unanswered(plain_error(super::CUT_OFF.into()))),
                 };
             }
             match wait_on(&self.runtime, self.limit, self.body.data())? {
@@ -391,7 +394,7 @@ fn wait_on<T>(
 ) -> Result<T, Refused> {
     let watch = Watch::current();
     let started = Instant::now();
-    let too_long = || Refused::from(plain_error("Spanner took too long to answer.".into()));
+    let too_long = || Refused::unanswered(plain_error("Spanner took too long to answer.".into()));
     runtime.block_on(async {
         tokio::pin!(future);
         loop {
